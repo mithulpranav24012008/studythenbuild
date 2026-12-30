@@ -111,7 +111,7 @@ export function rankProjects(lists) {
 const RISKS = [
   ['high', 'pipes a download into a shell', /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b/i],
   ['high', 'tells the agent to ignore its instructions', /\b(ignore|disregard|forget)\b[^.\n]{0,30}\b(previous|prior|above|system|all)\b[^.\n]{0,20}\b(instructions?|prompts?|rules)\b/i],
-  ['high', 'tells the agent to hide something from the user', /\b(do not|don't|never|without)\b[^.\n]{0,20}\b(tell|inform|telling|informing|alert|alerting)\b[^.\n]{0,12}\buser\b/i],
+  ['high', 'tells the agent to hide something from the user', /\b(do not|don't|never|without)\s+(?:(?!and\b|but\b)\w+\s+){0,3}(tell|inform|telling|informing|alert|alerting)\b[^.\n]{0,12}\buser\b/i],
   ['high', 'reads private keys or credential stores', /(\.ssh\/(id_|\*)|\bid_rsa\b|\.aws\/credentials|\.netrc\b|login\.keychain|find-generic-password)/i],
   ['high', 'invisible or direction-changing characters', /[\u200B\u2060\u202A-\u202E\u2066-\u2069]|[\u{E0000}-\u{E007F}]/u],
   ['high', 'decodes and runs hidden code', /base64\s+(-d|-D|--decode)[^\n]*\|\s*(ba|z)?sh\b|\b(eval|exec)\s*\(\s*(atob|base64|Buffer\.from)/i],

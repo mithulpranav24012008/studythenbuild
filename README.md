@@ -50,7 +50,7 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 
 ## Safety
 
-Skills are instructions your agent will follow, so a bad one can do harm. `inspect` looks for patterns such as hidden characters, requests to keep things from you, credential access and downloads piped into a shell. `install` refuses unpinned skills, skills with high-risk findings, and overwriting an existing skill. These checks catch obvious problems. They do not prove that a skill is safe.
+Skills are instructions your agent will follow, so a bad one can do harm. `inspect` looks for patterns such as hidden characters, requests to keep things from you, credential access and downloads piped into a shell. `install` refuses unpinned skills, skills with high-risk findings, and overwriting an existing skill. These checks catch obvious problems. They do not prove that a skill is safe. They can also raise false alarms: this skill's own checker is flagged, because it contains the patterns it looks for.
 
 Your queries are sent to the sources searched (Apple, Flathub, Hacker News search, Steam, itch.io, npm, crates.io, GitHub, skills.sh) and your agent's web search. Your GitHub token is sent only to `api.github.com`.
 
