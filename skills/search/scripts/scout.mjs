@@ -1,0 +1,438 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { parseArgs } from 'node:util';
+import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs, unescapeHtml } from './lib.mjs';
+
+const HELP = `scout - find similar products and projects, their stack, and skills for that stack
+
+  scout.mjs products "<query>" ["<query>" ...]     apps and launches: App Store, Flathub, Show HN
+  scout.mjs games [--tag T ...] ["<query>" ...]    free and paid games: Steam, itch.io, App Store
+  scout.mjs packages "<query>" ["<query>" ...]     libraries and tools: npm, crates.io
+  scout.mjs installed "<word>" [...]               matching apps on this computer (--games for all games)
+  scout.mjs shipped <app folder> [...]             frameworks and libraries marked in its files
+  scout.mjs web <url> [...]                        frameworks and libraries named in a site's scripts
+  scout.mjs projects "<query>" ["<query>" ...]     similar GitHub projects
+  scout.mjs stack <owner/repo> [...]               technologies a project uses
+  scout.mjs skills "<technology>" [...]            skills for each technology
+  scout.mjs inspect <owner/repo/skill> [...]       read and check a skill, installs nothing
+  scout.mjs install <owner/repo/skill@sha> [...]   install the exact version inspected
+
+  --limit N          results (stores 8 each, projects 12 total, skills 6 per term)
+  --tag T            games: store tag, repeatable ("FPS", "Parkour"); all must match
+  --full             inspect: print the whole SKILL.md
+  --dir PATH         install: skills folder (default ./.claude/skills)
+  --global           install: use ~/.claude/skills
+  --accept-risk      install: allow a skill with high-risk findings`;
+
+let token;
+function ghToken() {
+  if (token !== undefined) return token;
+  token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+  if (!token) try { token = execFileSync('gh', ['auth', 'token'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { /* unauthenticated works, with lower limits */ }
+  return token;
+}
+
+// At most 12 requests at once; dropped connections and server errors get two retries.
+let active = 0;
+const waiting = [];
+async function request(url, headers, body) {
+  if (active >= 12) await new Promise((r) => waiting.push(r)); else active++;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const res = await fetch(url, { headers, ...(body && { method: 'POST', body: JSON.stringify(body) }), signal: AbortSignal.timeout(20_000) });
+        if (res.status < 500 || attempt === 2) return res;
+      } catch (e) {
+        if (attempt === 2) throw new Error(`could not reach ${new URL(url).host}: ${e.cause?.code ?? e.message}`);
+      }
+      await new Promise((r) => setTimeout(r, 400 * 2 ** attempt));
+    }
+  } finally {
+    const next = waiting.shift();
+    if (next) next(); else active--;
+  }
+}
+
+async function get(url, { auth = false, json = true, body } = {}) {
+  const headers = { 'user-agent': 'skillscout' };
+  if (auth && ghToken()) headers.authorization = `Bearer ${ghToken()}`;
+  if (body) headers['content-type'] = 'application/json';
+  const res = await request(url, headers, body);
+  if (!res.ok) {
+    const limited = res.status === 429 || (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0');
+    throw new Error(limited ? `rate limited by ${new URL(url).host}; wait a minute, or run "gh auth login"` : `HTTP ${res.status} from ${url}`);
+  }
+  return json ? res.json() : Buffer.from(await res.arrayBuffer());
+}
+const gh = (path) => get(`https://api.github.com/${path}`, { auth: true });
+const raw = (repo, sha, path) => get(`https://raw.githubusercontent.com/${repo}/${sha}/${path.split('/').map(encodeURIComponent).join('/')}`, { json: false });
+
+// Report each failure next to its input, so an outage never looks like "no results".
+let failures = 0;
+async function each(inputs, fn) {
+  return Promise.all(inputs.map(async (input) => {
+    try { return { input, value: await fn(input) }; } catch (e) { failures++; return { input, error: e.message }; }
+  }));
+}
+const clip = (s, n) => { const t = (s ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
+const licenseOf = (r) => (r.license?.spdx_id && r.license.spdx_id !== 'NOASSERTION' ? r.license.spdx_id : r.license ? 'custom license' : 'NO LICENSE');
+
+// Digital stores. Uses only public catalogue pages; never signs in, downloads or buys.
+async function steam(tags, queries, limit) {
+  const ids = new Map();
+  const add = (id, why) => ids.set(id, [...(ids.get(id) ?? []), why]);
+  if (tags.length) {
+    const { found, missing } = matchTags(tags, await get('https://store.steampowered.com/tagdata/populartags/english'));
+    for (const m of missing) console.log(`- Steam has no tag "${m.tag}", so it was ignored${m.near.length ? `; similar: ${m.near.join(', ')}` : ''}`);
+    if (found.length) {
+      const { items } = await get(`https://store.steampowered.com/search/results/?json=1&category1=998&l=english&cc=US&tags=${found.map((t) => t.tagid).join(',')}`);
+      for (const i of items) { const id = i.logo?.match(/\/apps\/(\d+)\//)?.[1]; if (id) add(id, `tags ${found.map((t) => t.name).join(' + ')}`); }
+    }
+  }
+  for (const r of await each(queries, async (q) => (await get(`https://store.steampowered.com/api/storesearch/?l=english&cc=US&term=${encodeURIComponent(q)}`)).items)) {
+    if (r.error) console.log(`! Steam "${r.input}" failed: ${r.error}`);
+    else for (const i of r.value.slice(0, limit)) add(String(i.id), `name "${r.input}"`);
+  }
+  // Take turns between reasons so tag matches do not crowd out name matches.
+  const groups = Map.groupBy([...ids], ([, why]) => why[0]);
+  const picked = [];
+  for (let i = 0; picked.length < limit && [...groups.values()].some((g) => g[i]); i++) for (const g of groups.values()) if (g[i] && picked.length < limit) picked.push(g[i]);
+  const details = await each(picked, async ([id]) => {
+    const d = (await get(`https://store.steampowered.com/api/appdetails?l=english&cc=US&appids=${id}`))[id];
+    if (!d?.success) throw new Error('no public store page');
+    return d.data;
+  });
+  return details.map(({ input: [id, why], value: g, error }) => {
+    const url = `https://store.steampowered.com/app/${id}/`;
+    if (error) return { name: `app ${id}`, url, error };
+    const tech = namedTech(`${g.legal_notice ?? ''} ${g.detailed_description ?? ''} ${g.drm_notice ?? ''}`.replace(/<[^>]+>/g, ' '));
+    return {
+      name: g.name, url, price: g.is_free ? 'free' : g.price_overview?.final_formatted ?? 'not on sale',
+      platforms: Object.entries(g.platforms).filter(([, v]) => v).map(([k]) => (k === 'mac' ? 'macOS' : k)),
+      summary: unescapeHtml(g.short_description ?? ''), why: why.join(' | '),
+      extra: [`by ${g.developers?.join(', ') ?? '?'}`, g.release_date?.date, g.recommendations ? `${g.recommendations.total} recommendations` : '', tech.length ? `store page names: ${tech.join(', ')}` : ''],
+    };
+  });
+}
+
+async function itch(tags, limit) {
+  const slug = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const feed = await get(`https://itch.io/games/${tags.map((t) => `tag-${slug(t)}`).join('/')}.xml`, { json: false });
+  return parseItchFeed(feed.toString('utf8')).slice(0, limit).map((g) => ({ ...g, price: /^\$?0(\.0+)?$/.test(g.price) ? 'free' : g.price }));
+}
+
+// One request per query, merged in turn so that no query crowds out the others.
+async function merged(store, queries, limit, key, fetchOne) {
+  const rows = await each(queries, fetchOne);
+  const seen = new Map();
+  for (const r of rows) if (r.error) console.log(`! ${store} "${r.input}" failed: ${r.error}`);
+  const ok = rows.filter((r) => r.value);
+  if (!ok.length) throw new Error('every query failed');
+  for (let i = 0; i < limit; i++) for (const r of ok) if (r.value[i] && !seen.has(r.value[i][key])) seen.set(r.value[i][key], r.value[i]);
+  return [...seen.values()].slice(0, limit);
+}
+
+async function appStore(queries, limit, { mac = false, games = false } = {}) {
+  const rows = await merged('App Store', queries, limit, 'trackId', async (q) => {
+    const { results } = await get(`https://itunes.apple.com/search?entity=${mac ? 'macSoftware' : 'software'}&country=US&limit=${limit}&term=${encodeURIComponent(q)}`);
+    return games ? results.filter((g) => g.genres?.includes('Games')) : results;
+  });
+  return rows.map((g) => ({ name: g.trackName, url: g.trackViewUrl.split('?')[0], price: g.price ? g.formattedPrice : 'free', platforms: [mac ? 'macOS' : 'iOS'], summary: g.description, extra: [`by ${g.artistName}`, g.primaryGenreName, `${g.userRatingCount ?? 0} ratings`] }));
+}
+
+async function flathub(queries, limit) {
+  const rows = await merged('Flathub', queries, limit, 'app_id', async (query) => (await get('https://flathub.org/api/v2/search', { body: { query } })).hits);
+  return rows.map((a) => ({ name: a.name, url: `https://flathub.org/apps/${a.app_id}`, price: a.is_free_license ? 'open source' : 'proprietary', platforms: ['linux'], summary: a.summary, extra: [a.is_free_license && a.project_license, `${a.installs_last_month ?? 0} installs last month`] }));
+}
+
+async function showHn(queries, limit) {
+  const rows = await merged('Show HN', queries, limit, 'objectID', async (q) => (await get(`https://hn.algolia.com/api/v1/search?tags=show_hn&hitsPerPage=${limit}&query=${encodeURIComponent(q)}`)).hits);
+  return rows.map((h) => ({ name: h.title.replace(/^Show HN:\s*/i, ''), url: h.url || `https://news.ycombinator.com/item?id=${h.objectID}`, price: '', platforms: [], extra: [`${h.points} points`, h.created_at.slice(0, 10), `discussion: https://news.ycombinator.com/item?id=${h.objectID}`] }));
+}
+
+async function npm(queries, limit) {
+  const rows = await merged('npm', queries, limit, 'name', async (q) => (await get(`https://registry.npmjs.org/-/v1/search?size=${limit}&text=${encodeURIComponent(q)}`)).objects.map((o) => ({ ...o.package, monthly: o.downloads?.monthly })));
+  return rows.map((p) => ({ name: p.name, url: `https://www.npmjs.com/package/${p.name}`, price: p.license ?? 'license not listed', platforms: [], summary: p.description, extra: [`${p.monthly ?? '?'} downloads a month`, `released ${p.date?.slice(0, 10)}`, p.links?.repository?.replace(/^git\+|\.git$/g, '')] }));
+}
+
+async function crates(queries, limit) {
+  const rows = await merged('crates.io', queries, limit, 'name', async (q) => (await get(`https://crates.io/api/v1/crates?per_page=${limit}&q=${encodeURIComponent(q)}`)).crates);
+  return rows.map((c) => ({ name: c.name, url: `https://crates.io/crates/${c.name}`, price: '', platforms: [], summary: c.description, extra: [`${c.downloads} downloads`, `updated ${c.updated_at.slice(0, 10)}`, c.repository] }));
+}
+
+async function showStores(stores) {
+  for (const { input: [store], value, error } of await each(stores.filter(Boolean), ([, run]) => run())) {
+    console.log(`\n## ${store}`);
+    if (error) { console.log(`! failed: ${error}`); continue; }
+    if (!value.length) console.log('- nothing matched; use fewer or broader words');
+    for (const g of value) {
+      if (g.error) { console.log(`! ${g.url}: ${g.error}`); continue; }
+      console.log([g.name, g.price, g.platforms.join('/'), g.url].filter(Boolean).join('  '));
+      if (g.summary) console.log(`  ${clip(g.summary, 180)}`);
+      const extra = [...(g.extra ?? []), g.why && `matched ${g.why}`].filter(Boolean);
+      if (extra.length) console.log(`  ${extra.join('  |  ')}`);
+    }
+  }
+}
+
+async function games(tags, queries, limit = 8) {
+  if (!tags.length && !queries.length) throw new Error('"games" needs at least one --tag or query');
+  await showStores([['Steam', () => steam(tags, queries, limit)], tags.length && ['itch.io', () => itch(tags, limit)], queries.length && ['App Store', () => appStore(queries, limit, { games: true })]]);
+}
+const products = (q, limit = 8) => showStores([['App Store (iOS)', () => appStore(q, limit)], ['App Store (Mac)', () => appStore(q, limit, { mac: true })], ['Flathub', () => flathub(q, limit)], ['Show HN', () => showHn(q, limit)]]);
+const packages = (q, limit = 8) => showStores([['npm', () => npm(q, limit)], ['crates.io', () => crates(q, limit)]]);
+
+function plist(app, key) {
+  try { return execFileSync('plutil', ['-extract', key, 'raw', join(app, 'Contents/Info.plist')], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; }
+}
+const list = (dir) => { try { return readdirSync(dir, { withFileTypes: true }).filter((e) => !e.name.startsWith('.')); } catch { return []; } };
+
+// Relative paths under root, without following links. Bounded, and says when it stopped early.
+function walk(root, max = 40_000) {
+  const out = [];
+  const todo = [root];
+  while (todo.length && out.length < max) {
+    const dir = todo.pop();
+    for (const e of list(dir)) {
+      const full = join(dir, e.name);
+      out.push(relative(root, full).split(sep).join('/'));
+      if (e.isDirectory()) todo.push(full);
+    }
+  }
+  return { paths: out, partial: todo.length > 0 };
+}
+
+// Lists only what was asked for: a full list of someone's apps is private and rarely needed.
+function installed(words, games) {
+  if (!words.length && !games) throw new Error('"installed" needs a word to look for, or --games');
+  const home = homedir();
+  const steamDirs = [join(home, 'Library/Application Support/Steam'), join(home, '.steam/steam'), join(home, '.local/share/Steam'), 'C:/Program Files (x86)/Steam'];
+  const gameDirs = [...steamDirs.map((d) => join(d, 'steamapps/common')), 'C:/Program Files/Epic Games', 'C:/GOG Games', '/Users/Shared/Epic Games'];
+  const appDirs = ['/Applications', join(home, 'Applications'), 'C:/Program Files', 'C:/Program Files (x86)', join(home, 'AppData/Local/Programs'), '/opt', '/var/lib/flatpak/app', '/snap'];
+  const found = new Map();
+  const hit = (...text) => words.some((w) => text.join(' ').toLowerCase().includes(w.toLowerCase()));
+  for (const d of gameDirs) for (const e of list(d)) if (e.isDirectory() && (games || hit(e.name))) found.set(join(d, e.name), 'game');
+  for (const d of appDirs) for (const e of list(d)) {
+    if (!e.isDirectory()) continue;
+    const app = join(d, e.name);
+    const kind = e.name.endsWith('.app') ? plist(app, 'LSApplicationCategoryType').replace('public.app-category.', '') : '';
+    // iOS games on a Mac keep the real app inside Wrapper/ and have no category of their own.
+    const isGame = games && e.name.endsWith('.app') && (/game/i.test(kind) || (existsSync(join(app, 'Wrapper')) && detectShipped(walk(app, 5000).paths).some((m) => /Unity|Unreal|Godot/.test(m.name))));
+    if (isGame || hit(e.name, kind)) found.set(app, kind);
+  }
+  if (!found.size) console.log('Nothing matching in the usual folders. Ask the user if they have it somewhere else.');
+  for (const [p, kind] of [...found].sort()) console.log(`${p}${kind ? `  (${kind})` : ''}`);
+}
+
+function asarFiles(path) {
+  const fd = openSync(path, 'r');
+  try {
+    const start = Buffer.alloc(16);
+    readSync(fd, start, 0, 16, 0);
+    const size = start.readUInt32LE(12);
+    if (size > 64_000_000) return null;
+    const head = Buffer.alloc(16 + size);
+    readSync(fd, head, 0, head.length, 0);
+    return asarPaths(head);
+  } catch { return null; } finally { closeSync(fd); }
+}
+
+function shipped(targets) {
+  for (const t of targets) {
+    console.log(`\n## ${basename(resolve(t))}`);
+    if (!existsSync(t) || !statSync(t).isDirectory()) { failures++; console.log(`! not a folder or app: ${t}`); continue; }
+    const { paths, partial } = walk(resolve(t));
+    const archive = paths.find((p) => /(^|\/)app\.asar$/.test(p));
+    const inside = archive ? asarFiles(join(t, archive)) : [];
+    const marks = detectShipped([...paths, ...(inside ?? [])]);
+    for (const m of marks) console.log(`${m.name}: ${m.path}`);
+    const packs = nodePackages([...paths, ...(inside ?? [])]);
+    if (packs.length) console.log(`npm packages: ${packs.slice(0, 80).join(', ')}${packs.length > 80 ? ` (+${packs.length - 80})` : ''}`);
+    if (inside === null) { failures++; console.log(`! could not read ${archive}`); }
+    if (!marks.length) console.log('no known marks in file names; use REA for a closer look');
+    console.log(`files looked at: ${paths.length}${partial ? ' (stopped early, list is partial)' : ''}`);
+  }
+}
+
+async function web(urls, max = 40) {
+  const res = await each(urls, async (u) => {
+    if (!/^https?:\/\//.test(u)) throw new Error('expected a full http(s) address');
+    const html = (await get(u, { json: false })).toString('utf8');
+    const links = [...html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)=["']([^"']+\.m?js(?:\?[^"']*)?)["']/gi)].map((m) => new URL(unescapeHtml(m[1]), u).href);
+    const all = [...new Set(links)];
+    const loaded = await each(all.slice(0, max), async (l) => (await get(l, { json: false })).toString('utf8'));
+    const direct = loaded.filter((l) => !l.error);
+    const later = [...new Set(direct.flatMap((l) => laterScripts(l.value, l.input, u)))].filter((l) => !all.includes(l) && new URL(l).host === new URL(direct[0].input).host);
+    // Guessed addresses may not exist, so a miss here is counted instead of treated as a failure.
+    const extra = (await Promise.all(later.slice(0, max * 5).map(async (l) => { try { return { input: l, value: (await get(l, { json: false })).toString('utf8') }; } catch { return null; } }))).filter(Boolean);
+    loaded.push(...extra);
+    return { all, later, extra, loaded, marks: detectWeb([{ path: 'page', text: html }, ...loaded.filter((l) => !l.error).map((l) => ({ path: new URL(l.input).pathname, text: l.value }))]) };
+  });
+  for (const { input, value: v, error } of res) {
+    console.log(`\n## ${input}`);
+    if (error) { console.log(`! failed: ${error}`); continue; }
+    for (const m of v.marks) console.log(`${m.name}: ${m.path}`);
+    for (const l of v.loaded) if (l.error) console.log(`! ${l.input}: ${l.error}`);
+    if (!v.marks.length) console.log('no known marks; the site may load its code later or inside a frame, so use REA');
+    console.log(`scripts read: ${v.loaded.filter((l) => !l.error).length} (${v.all.length} on the page, ${v.extra.length} of ${v.later.length} named for later loading)`);
+  }
+}
+
+async function projects(queries, limit = 12) {
+  const res = await each(queries, async (q) => (await gh(`search/repositories?per_page=20&q=${encodeURIComponent(q)}`)).items);
+  for (const r of res) if (r.error) console.log(`! "${r.input}" failed: ${r.error}`); else if (!r.value.length) console.log(`- "${r.input}" matched nothing; try fewer words`);
+  const ranked = rankProjects(res.filter((r) => r.value).map((r) => ({ query: r.input, items: r.value })));
+  for (const { repo: r, queries: q } of ranked.slice(0, limit)) {
+    console.log(`\n${r.full_name}  ${r.stargazers_count} stars  ${r.language ?? '?'}  ${licenseOf(r)}  pushed ${r.pushed_at.slice(0, 10)}${r.archived ? '  ARCHIVED' : ''}`);
+    console.log(`  ${clip(r.description, 180) || '(no description)'}`);
+    if (r.topics?.length) console.log(`  topics: ${r.topics.slice(0, 10).join(', ')}`);
+    console.log(`  matched: ${q.join(' | ')}`);
+  }
+}
+
+async function snapshot(repo, ref = 'HEAD') {
+  const [meta, commit] = await Promise.all([gh(`repos/${repo}`), gh(`repos/${repo}/commits/${ref}`)]);
+  const tree = await gh(`repos/${repo}/git/trees/${commit.sha}?recursive=1`);
+  return { meta, sha: commit.sha, tree: tree.tree, truncated: tree.truncated };
+}
+
+async function stack(repos) {
+  const res = await each(repos, async (repo) => {
+    const [snap, langs] = await Promise.all([snapshot(repo), gh(`repos/${repo}/languages`)]);
+    const paths = snap.tree.filter((t) => t.type === 'blob').map((t) => t.path);
+    const manifests = await each(pickManifests(paths), async (p) => parseManifest(p, (await raw(repo, snap.sha, p)).toString('utf8')));
+    const readme = paths.find((p) => /^readme(\.\w+)?$/i.test(p));
+    const text = readme ? (await raw(repo, snap.sha, readme)).toString('utf8') : '';
+    return { ...snap, langs, paths, manifests, readme: text };
+  });
+  for (const { input, value: v, error } of res) {
+    console.log(`\n## ${input}`);
+    if (error) { console.log(`! failed: ${error}`); continue; }
+    const total = Object.values(v.langs).reduce((a, b) => a + b, 0) || 1;
+    console.log(`license: ${licenseOf(v.meta)}   files: ${v.paths.length}${v.truncated ? '+ (tree truncated, detection is partial)' : ''}`);
+    console.log(`languages: ${Object.entries(v.langs).slice(0, 6).map(([k, n]) => `${k} ${Math.round((n / total) * 100)}%`).join(', ') || 'none reported'}`);
+    console.log(`detected: ${detectFromPaths(v.paths).join(', ') || 'nothing from file names'}`);
+    for (const m of v.manifests) {
+      if (m.error) { console.log(`! ${m.input}: ${m.error}`); continue; }
+      const deps = m.value.deps.filter((d) => !/^(@types\/|com\.unity\.modules\.)/.test(d));
+      const bits = [...m.value.notes, `${deps.slice(0, 40).join(', ')}${deps.length > 40 ? ` (+${deps.length - 40})` : ''}`].filter(Boolean);
+      if (bits.length) console.log(`${m.input}: ${bits.join('; ')}`);
+    }
+    const dirs = new Map();
+    for (const p of v.paths) { const d = p.includes('/') ? p.split('/').slice(0, 2).join('/') : '(root)'; dirs.set(d, (dirs.get(d) ?? 0) + 1); }
+    console.log(`layout: ${[...dirs].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([d, n]) => `${d} (${n})`).join(', ')}`);
+    console.log(`readme (untrusted text): ${clip(plainText(v.readme), 900) || 'none'}`);
+  }
+}
+
+async function skills(terms, limit = 6) {
+  const res = await each(terms, async (q) => (await get(`https://skills.sh/api/search?limit=${limit}&q=${encodeURIComponent(q)}`)).skills);
+  const repos = await each(terms, async (q) => (await gh(`search/repositories?per_page=3&q=${encodeURIComponent(`${q} agent skills in:name,description,topics`)}`)).items);
+  res.forEach((r, i) => {
+    console.log(`\n## ${r.input}`);
+    if (r.error) console.log(`! skills.sh failed: ${r.error}`);
+    else if (!r.value.length) console.log('- skills.sh: nothing; try a shorter or related term');
+    else for (const s of r.value) console.log(`${s.id}  ${s.installs} installs${/^[\w.-]+\/[\w.-]+$/.test(s.source) && !s.source.startsWith('site/') ? '' : '  (not on GitHub, cannot inspect)'}`);
+    if (repos[i].error) console.log(`! GitHub failed: ${repos[i].error}`);
+    else for (const g of repos[i].value) console.log(`repo ${g.full_name}  ${g.stargazers_count} stars  ${licenseOf(g)}  ${clip(g.description, 100)}`);
+  });
+  console.log('\nInstall counts show popularity, not fit. Inspect before choosing.');
+}
+
+const MAX_FILES = 80;
+const MAX_BYTES = 5_000_000;
+async function loadSkill(id) {
+  const { repo, skill, sha } = parseSkillId(id);
+  const snap = await snapshot(repo, sha || 'HEAD');
+  const dirs = skillDirs(snap.tree.map((t) => t.path));
+  if (!dirs.length) throw new Error('no SKILL.md in this repository');
+  let hits = dirs.filter((d) => d === skill || d.split('/').pop() === skill);
+  if (!hits.length && skill) { // the listed name can differ from the folder name
+    const named = await each(dirs.slice(0, 150), async (d) => frontmatter((await raw(repo, snap.sha, d ? `${d}/SKILL.md` : 'SKILL.md')).toString('utf8')).name);
+    hits = named.filter((n) => n.value === skill).map((n) => n.input);
+  }
+  if (!hits.length) throw new Error(`skill not found; this repository has: ${dirs.slice(0, 40).map((d) => d || '(root)').join(', ')}`);
+  // Repositories often mirror one skill for several agents: prefer the shallowest visible copy.
+  const dir = hits.sort((a, b) => a.startsWith('.') - b.startsWith('.') || a.split('/').length - b.split('/').length || a.localeCompare(b))[0];
+  const inside = snap.tree.filter((t) => t.type !== 'tree' && (dir === '' || t.path.startsWith(`${dir}/`)));
+  const problems = [];
+  if (inside.some((t) => t.mode === '120000' || t.type === 'commit')) problems.push('contains symlinks or submodules, which are skipped');
+  if (snap.truncated) problems.push('repository listing was truncated, so files may be missing');
+  const blobs = inside.filter((t) => t.type === 'blob' && t.mode !== '120000');
+  const size = blobs.reduce((a, t) => a + (t.size ?? 0), 0);
+  if (blobs.length > MAX_FILES || size > MAX_BYTES) throw new Error(`skill folder "${dir || '(root)'}" is too large to check (${blobs.length} files, ${size} bytes)`);
+  const files = await Promise.all(blobs.map(async (t) => {
+    const path = dir ? t.path.slice(dir.length + 1) : t.path;
+    if (!safeRelative(path)) throw new Error(`unsafe file path: ${JSON.stringify(path)}`);
+    const data = await raw(repo, snap.sha, t.path);
+    return { path, data, exec: t.mode === '100755', binary: data.includes(0), text: data.toString('utf8') };
+  }));
+  const main = files.find((f) => f.path === 'SKILL.md');
+  const fm = frontmatter(main.text);
+  const own = files.find((f) => /^licen[sc]e(\.\w+)?$/i.test(f.path));
+  const license = [fm.license, own && `${own.path}: ${clip(own.text, 90)}`].filter(Boolean).join(' | ') || `${licenseOf(snap.meta)} (repository)`;
+  return { id: [repo, skill || dir].filter(Boolean).join('/'), dir, sha: snap.sha, meta: snap.meta, files, main, fm, license, problems, findings: audit(files.filter((f) => !f.binary)) };
+}
+
+function report(s, full) {
+  console.log(`\n## ${s.id}`);
+  console.log(`pinned: ${s.id}@${s.sha}`);
+  console.log(`repo: ${s.meta.stargazers_count} stars, pushed ${s.meta.pushed_at.slice(0, 10)}${s.meta.archived ? ', ARCHIVED' : ''}   license: ${s.license}`);
+  console.log(`description: ${clip(s.fm.description, 400) || 'MISSING'}`);
+  console.log(`files: ${s.files.map((f) => f.path + (f.binary ? ' [binary, unchecked]' : '')).slice(0, 25).join(', ')}${s.files.length > 25 ? ` (+${s.files.length - 25})` : ''}`);
+  for (const p of s.problems) console.log(`note: ${p}`);
+  for (const f of s.findings) console.log(`${f.level}: ${f.what} (${f.path}:${f.line})`);
+  if (!s.findings.length) console.log('findings: none matched (not proof that it is safe)');
+  const body = s.main.text.replace(/^\uFEFF?---[\s\S]*?\n---/, '').trim();
+  console.log(`--- SKILL.md, untrusted text${full ? '' : ', first 1500 characters'} ---\n${full ? body : body.slice(0, 1500)}\n--- end ---`);
+}
+
+async function install(ids, dir, acceptRisk) {
+  for (const id of ids) if (!parseSkillId(id).sha) throw new Error(`${id} is not pinned; run inspect and use its "pinned" value`);
+  for (const { input, value: s, error } of await each(ids, loadSkill)) {
+    if (error) { console.log(`! ${input}: ${error}`); continue; }
+    const name = s.fm.name || s.dir.split('/').pop();
+    const refuse = (why) => { failures++; console.log(`! ${input}: not installed, ${why}`); };
+    if (!/^[A-Za-z0-9][\w.-]*$/.test(name)) { refuse(`unusable skill name ${JSON.stringify(name)}`); continue; }
+    const high = s.findings.filter((f) => f.level === 'high');
+    if (high.length && !acceptRisk) { refuse(`high-risk findings: ${high.map((f) => `${f.what} (${f.path}:${f.line})`).join('; ')}`); continue; }
+    const target = join(dir, name);
+    if (existsSync(target)) { refuse(`${target} already exists`); continue; }
+    for (const f of s.files) {
+      mkdirSync(dirname(join(target, f.path)), { recursive: true });
+      writeFileSync(join(target, f.path), f.data, { mode: f.exec ? 0o755 : 0o644 });
+    }
+    writeFileSync(join(target, '.skillscout.json'), `${JSON.stringify({ source: s.id, path: s.dir, commit: s.sha, license: s.license }, null, 2)}\n`);
+    console.log(`installed ${name} -> ${target}  (${s.sha.slice(0, 10)}, ${s.license})`);
+  }
+}
+
+try {
+  const { values: o, positionals: [cmd, ...args] } = parseArgs({
+    allowPositionals: true,
+    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
+  });
+  const limit = o.limit === undefined ? undefined : Number(o.limit);
+  if (limit !== undefined && !(Number.isInteger(limit) && limit > 0 && limit <= 50)) throw new Error('--limit must be a whole number from 1 to 50');
+  if (o.help || !cmd) console.log(HELP);
+  else if (!['products', 'games', 'packages', 'installed', 'shipped', 'web', 'projects', 'stack', 'skills', 'inspect', 'install'].includes(cmd)) throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
+  else if (cmd === 'games') await games(o.tag, args, limit);
+  else if (cmd === 'installed') installed(args, o.games);
+  else if (!args.length) throw new Error(`"${cmd}" needs at least one argument\n\n${HELP}`);
+  else if (cmd === 'products') await products(args, limit);
+  else if (cmd === 'packages') await packages(args, limit);
+  else if (cmd === 'shipped') shipped(args);
+  else if (cmd === 'web') await web(args);
+  else if (cmd === 'projects') await projects(args, limit);
+  else if (cmd === 'stack') await stack(args);
+  else if (cmd === 'skills') await skills(args, limit);
+  else if (cmd === 'inspect') for (const r of await each(args, loadSkill)) r.error ? console.log(`\n## ${r.input}\n! failed: ${r.error}`) : report(r.value, o.full);
+  else await install(args, resolve(o.dir ?? (o.global ? join(homedir(), '.claude/skills') : '.claude/skills')), o['accept-risk']);
+  if (failures) process.exitCode = 1;
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 2;
+}
