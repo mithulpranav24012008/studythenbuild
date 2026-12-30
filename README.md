@@ -38,6 +38,8 @@ This is the result of a real run:
 
 **What it built,** after a yes to that plan: streaks that respect days off and skipped days, a day that can end as late as 6 am, a map of the year, calendar reminders, backup and restore, and offline use. It tested the features in a browser and ran the streak tests in several time zones.
 
+[See the code and try it](https://github.com/mithulpranav24012008/habit-tracker).
+
 ## Install
 
 For Claude Code:
