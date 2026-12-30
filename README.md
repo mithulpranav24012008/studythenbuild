@@ -9,8 +9,8 @@ A `/search` skill for AI coding agents. Describe anything you want to build (web
 ```
 
 1. Finds similar products, free and paid, in the stores and directories that fit your request, plus open source projects.
-2. Analyzes what they are built with. Installed apps and live websites are examined with REA. For paid products you do not own, it uses public information.
-3. Finds open source agent skills for those technologies, reads them and checks them.
+2. Works out what they are built with, layer by layer. What cannot be detected is inferred, and marked as a guess. Installed apps and live websites are examined with REA. For paid products you do not own, it uses public information.
+3. Finds an open source agent skill for each technology separately, reads it and checks it.
 4. Shows you the projects, the stack and the skills, and asks before installing.
 5. Builds your project using those skills.
 
@@ -69,10 +69,21 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 | `shipped <app or folder> ...` | Spots frameworks and libraries in an installed app or game |
 | `web <url> ...` | Spots frameworks and libraries in a website's scripts |
 | `projects "<query>" ...` | Finds similar GitHub projects |
+| `similar "<description>" ...` | Finds popular repositories by meaning, in a local index |
+| `index` | Builds or refreshes that index |
 | `stack <owner/repo> ...` | Lists the technologies a project uses |
-| `skills "<technology>" ...` | Finds skills on skills.sh and GitHub |
+| `skills "<technology>" ...` | Finds skills for each technology separately, and names those without one |
 | `inspect <owner/repo/skill> ...` | Reads and checks a skill without installing it |
 | `install <owner/repo/skill@commit> ...` | Installs the exact version inspected |
+
+## The repository index
+
+`scout.mjs index` collects popular GitHub repositories into a searchable database on your computer, so the agent can find projects by describing them. By default it takes every repository with 1,000 or more stars. Go lower with `--min-stars 500`, and add README excerpts with `--readmes 1000`.
+
+- It stores names, descriptions, topics, licenses and short README excerpts. It does not store source code.
+- It needs `gh auth login` and Node 22.13 or newer. It can take an hour or more, can be stopped and continued, and stops by itself before your disk gets full.
+- Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text`, on your computer. Without it, keyword search still works.
+- The file is `~/.cache/studythenbuild/repos.db`. Delete it whenever you like.
 
 ## Safety
 

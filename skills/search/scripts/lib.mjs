@@ -286,3 +286,14 @@ export function asarPaths(head) {
 export function nodePackages(paths) {
   return [...new Set(paths.map((p) => p.match(/(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/@.][^/]*)/)?.[1]).filter(Boolean))].sort();
 }
+
+// Whether a skill is really about a technology: its own name or its repository names it. Directory
+// searches are fuzzy, so without this check "dexie" also returns unrelated skills.
+export function isAbout(term, id) {
+  const words = (s) => s.toLowerCase().replace(/([a-z])\.(?=js\b)/g, '$1').split(/[^a-z0-9+#]+/).filter(Boolean);
+  const plain = (w) => w.replace(/(?<=.{2})js$/, '');
+  const have = words(id).map(plain);
+  const joined = have.join('');
+  const want = words(term).map(plain);
+  return want.length > 0 && (want.every((w) => have.includes(w)) || (want.length > 1 && joined.includes(want.join(''))));
+}

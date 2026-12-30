@@ -1,0 +1,61 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { DIMS, collect, excerpt, ftsQuery, indexInfo, openIndex, pack, saveRepos, similar, splitRanges } from '../skills/search/scripts/repos.mjs';
+
+// Tests never reach a real Ollama: this stands for one that is not running.
+const off = { embedder: async () => { throw new Error('off'); } };
+const row = (name, stars, description, topics = '') => ({ name, stars, language: 'TypeScript', license: 'MIT', pushed: '2026-01-01', description, topics });
+
+test('ranges never hold more than GitHub returns, and leave no gaps', async () => {
+  const stars = Array.from({ length: 30_000 }, (_, i) => Math.floor(1000 + 3e6 / (i + 1)));
+  const count = async (low, high) => stars.filter((s) => s >= low && s <= high).length;
+  const ranges = await splitRanges(count, 1000, Infinity);
+  assert.equal(ranges.reduce((a, r) => a + r.n, 0), stars.length);
+  for (const r of ranges) assert.ok(r.n <= 1000 || r.low === r.high);
+  const sorted = ranges.toSorted((a, b) => a.low - b.low);
+  sorted.slice(1).forEach((r, i) => assert.equal(r.low, sorted[i].high + 1));
+});
+
+test('collects pages, resumes, and finds repositories by word', async () => {
+  const db = await openIndex(':memory:');
+  let calls = 0;
+  const node = (i) => ({ nameWithOwner: `o/r${i}`, description: i === 3 ? 'A puzzle platformer' : 'Other', stargazerCount: 2000 + i, pushedAt: '2026-01-01T00:00:00Z', primaryLanguage: null, licenseInfo: null, repositoryTopics: { nodes: [{ topic: { name: 'game' } }] } });
+  const graphql = async (q) => {
+    calls++;
+    const many = /stars:1959\.\.|stars:19|stars:2\d\d\d|stars:1[4-9]\d\d\.\./.test(q);
+    if (q.includes('repositoryCount')) return { search: { repositoryCount: many ? 5 : 0 } };
+    return q.includes('after:') ? { search: { pageInfo: { hasNextPage: false }, nodes: [node(3), node(4)] } } : { search: { pageInfo: { hasNextPage: true, endCursor: 'c' }, nodes: [node(0), node(1), node(2)] } };
+  };
+  const options = { graphql, minStars: 1000, readmes: 0, log: () => {}, path: '/tmp/x' };
+  await collect(db, options);
+  assert.equal(indexInfo(db, ':memory:').repos, 5);
+  const before = calls;
+  await collect(db, options);
+  assert.equal(calls, before, 'a finished collection asks GitHub nothing');
+  const { rows, meaning } = await similar(db, 'puzzle platformers', off);
+  assert.equal(meaning, false);
+  assert.equal(rows[0].name, 'o/r3');
+});
+
+test('finds by meaning when no word matches, and refreshes changed text', async () => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/planck', 5000, 'Rigid body engine'), row('b/chart', 9000, 'Plot data')]);
+  const vec = (i) => pack(Array.from({ length: DIMS }, (_, j) => (j === i ? 1 : 0)));
+  const set = db.prepare('UPDATE repos SET vec = ? WHERE name = ?');
+  set.run(new Uint8Array(vec(0).buffer), 'a/planck');
+  set.run(new Uint8Array(vec(1).buffer), 'b/chart');
+  const { rows, meaning } = await similar(db, 'simulate falling crates', { embedder: async () => [vec(0)] });
+  assert.equal(meaning, true);
+  assert.equal(rows[0].name, 'a/planck');
+  saveRepos(db, [row('a/planck', 6000, 'Rigid body engine'), row('b/chart', 9000, 'Draw charts')]);
+  assert.deepEqual(db.prepare('SELECT name, vec IS NULL gone FROM repos ORDER BY name').all().map((r) => [r.name, r.gone]), [['a/planck', 0], ['b/chart', 1]]);
+  assert.equal((await similar(db, 'charts', off)).rows[0].name, 'b/chart');
+});
+
+test('search text cannot break the query, and excerpts are clean', async () => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/b', 1, 'C++ "quoted" NEAR(')]);
+  for (const q of ['"', 'NEAR(a b)', "'; DROP TABLE repos", 'c++ OR *', '']) assert.ok(Array.isArray((await similar(db, q, off)).rows), q);
+  assert.equal(ftsQuery('I wanna make a 2D puzzle game like LIMBO'), '"2d" OR "puzzle" OR "game" OR "limbo"');
+  assert.equal(excerpt('# Title\n[![b](x)](y) See [docs](z).\n```js\ncode\n```\n| a | b |\nReal text https://x.y'), 'Title See docs. Real text');
+});

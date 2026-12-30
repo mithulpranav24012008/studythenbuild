@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs } from '../skills/search/scripts/lib.mjs';
+import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, isAbout, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs } from '../skills/search/scripts/lib.mjs';
 
 test('detects engines and ignores vendored files', () => {
   assert.deepEqual(detectFromPaths(['ProjectSettings/ProjectVersion.txt', 'Assets/a.cs']), ['Unity']);
@@ -110,4 +110,9 @@ test('recognizes app frameworks and website stacks', () => {
   assert.deepEqual(site('<script src="/_next/static/a.js">'), ['Next.js']);
   assert.deepEqual(site('<div ng-version="17">'), ['Angular']);
   assert.deepEqual(site('We react to views and stripes from a therapier'), []);
+});
+
+test('tells skills about a technology from loose matches', () => {
+  for (const [term, id] of [['dexie', 'a/skills/dexiejs'], ['three.js', 'x/threejs-skills/threejs-lighting'], ['github actions', 'a/b/github-actions'], ['react native', 'a/b/react-native-skills'], ['next.js', 'a/b/nextjs-app-router'], ['c#', 'a/b/c#-style']]) assert.ok(isAbout(term, id), term);
+  for (const [term, id] of [['dexie', 'avandarlabs/avandar/ava-model-creation'], ['wall running', 'a/dotfiles/optimise-github-actions'], ['react native', 'a/b/react-testing'], ['go', 'a/b/django-forms'], ['', 'a/b/c']]) assert.equal(isAbout(term, id), false, term);
 });

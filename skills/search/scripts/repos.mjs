@@ -1,0 +1,192 @@
+// A local, searchable index of popular GitHub repositories: names, descriptions, topics and short
+// README excerpts, never source code. Keyword search uses SQLite. Search by meaning is added when
+// Ollama runs here with the model below; without it, keywords still work.
+import { existsSync, mkdirSync, statSync, statfsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { plainText } from './lib.mjs';
+
+export const MODEL = 'nomic-embed-text';
+export const DIMS = 256; // the model's vectors may be cut short; this keeps the index small
+const OLLAMA = process.env.OLLAMA_HOST?.startsWith('http') ? process.env.OLLAMA_HOST : 'http://127.0.0.1:11434';
+const AT_ONCE = 5; // requests to GitHub; many more would trip its limit on parallel work
+const KEEP_FREE = 600 * 2 ** 20;
+export const indexPath = () => process.env.STUDYTHENBUILD_INDEX || join(homedir(), '.cache/studythenbuild/repos.db');
+
+export async function openIndex(path = indexPath()) {
+  // Node warns that its built-in SQLite is experimental; that is noise here.
+  const emit = process.emitWarning;
+  process.emitWarning = () => {};
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); }
+  catch { throw new Error(`the repository index needs Node 22.13 or newer; this is ${process.version}. Everything else works without it`); }
+  finally { process.emitWarning = emit; }
+  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+    CREATE TABLE IF NOT EXISTS repos (
+      id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, stars INTEGER, language TEXT, license TEXT, pushed TEXT,
+      description TEXT, topics TEXT, readme TEXT, vec BLOB);
+    CREATE TABLE IF NOT EXISTS done (range TEXT PRIMARY KEY, at TEXT);
+    CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(name, description, topics, readme, content='repos', content_rowid='id', tokenize='porter unicode61');
+    CREATE TRIGGER IF NOT EXISTS added AFTER INSERT ON repos BEGIN
+      INSERT INTO words(rowid, name, description, topics, readme) VALUES (new.id, new.name, new.description, new.topics, new.readme); END;
+    CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE OF name, description, topics, readme ON repos BEGIN
+      INSERT INTO words(words, rowid, name, description, topics, readme) VALUES ('delete', old.id, old.name, old.description, old.topics, old.readme);
+      INSERT INTO words(rowid, name, description, topics, readme) VALUES (new.id, new.name, new.description, new.topics, new.readme); END;`);
+  return db;
+}
+
+export function saveRepos(db, rows) {
+  // Text that changed needs a new vector; stars and dates alone do not.
+  const put = db.prepare(`INSERT INTO repos (name, stars, language, license, pushed, description, topics) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET stars = excluded.stars, language = excluded.language, license = excluded.license, pushed = excluded.pushed,
+      vec = CASE WHEN description IS excluded.description AND topics IS excluded.topics THEN vec END, description = excluded.description, topics = excluded.topics`);
+  db.exec('BEGIN');
+  try { for (const r of rows) put.run(r.name, r.stars, r.language, r.license, r.pushed, r.description, r.topics); db.exec('COMMIT'); }
+  catch (e) { db.exec('ROLLBACK'); throw e; }
+}
+
+const clip = (s, n) => (s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+const fields = 'nameWithOwner description stargazerCount pushedAt primaryLanguage { name } licenseInfo { spdxId } repositoryTopics(first: 15) { nodes { topic { name } } }';
+const toRow = (n) => ({
+  name: n.nameWithOwner, stars: n.stargazerCount, language: n.primaryLanguage?.name ?? null, license: n.licenseInfo?.spdxId ?? null,
+  pushed: n.pushedAt?.slice(0, 10) ?? null, description: clip(n.description, 350), topics: n.repositoryTopics.nodes.map((t) => t.topic.name).join(' '),
+});
+
+/** Star ranges that hold at most 1,000 repositories each, the most GitHub returns for one search. */
+export async function splitRanges(count, low, high) {
+  const n = await count(low, high);
+  if (n <= 1000 || low === high) return [{ low, high, n }];
+  // Repositories thin out quickly as stars rise, so split on a ratio, not in the middle.
+  const mid = high === Infinity ? low * 2 : Math.max(low, Math.min(high - 1, Math.floor(Math.sqrt(low * high))));
+  return [...await splitRanges(count, mid + 1, high), ...await splitRanges(count, low, mid)];
+}
+const label = (low, high) => (high === Infinity ? `>=${low}` : low === high ? `${low}` : `${low}..${high}`);
+
+const freeBytes = (path) => { const s = statfsSync(dirname(path)); return s.bavail * s.bsize; };
+function checkSpace(path) {
+  if (freeBytes(path) < KEEP_FREE) throw new Error(`stopped: less than ${KEEP_FREE / 2 ** 20} MB of disk space is free. What was collected so far is kept.`);
+}
+
+export async function collect(db, { graphql, minStars, readmes, log, path = indexPath() }) {
+  const filter = 'archived:false';
+  const count = async (low, high) => (await graphql(`{ search(query: "stars:${label(low, high)} ${filter}", type: REPOSITORY, first: 1) { repositoryCount } }`)).search.repositoryCount;
+  const isDone = db.prepare("SELECT 1 FROM done WHERE range = ? AND at > date('now', '-30 days')");
+  const markDone = db.prepare("INSERT OR REPLACE INTO done VALUES (?, date('now'))");
+  const total = () => db.prepare('SELECT count(*) c FROM repos').get().c;
+
+  // Work down in bands, so the most popular come first and a stopped run can go on where it was.
+  const bands = [];
+  for (let low = 16000, high = Infinity; high >= minStars; high = low - 1, low = Math.max(minStars, Math.floor(low / 1.4))) { if (low <= high) bands.push([Math.max(low, minStars), high]); if (low <= minStars) break; }
+  for (const [low, high] of bands) {
+    if (isDone.get(label(low, high))) continue;
+    const queue = (await splitRanges(count, low, high)).filter((r) => r.n);
+    const worker = async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) {
+        const range = label(r.low, r.high);
+        if (isDone.get(range)) continue;
+        for (let cursor = null; ;) {
+          checkSpace(path);
+          const { search } = await graphql(`{ search(query: "stars:${range} ${filter} sort:stars", type: REPOSITORY, first: 100${cursor ? `, after: "${cursor}"` : ''}) { pageInfo { hasNextPage endCursor } nodes { ... on Repository { ${fields} } } } }`);
+          saveRepos(db, search.nodes.filter((n) => n?.nameWithOwner).map(toRow));
+          if (!search.pageInfo.hasNextPage) break;
+          cursor = search.pageInfo.endCursor;
+        }
+        markDone.run(range);
+      }
+    };
+    await Promise.all(Array.from({ length: AT_ONCE }, worker));
+    markDone.run(label(low, high));
+    log(`${total()} repositories, down to ${low} stars`);
+  }
+
+  if (!readmes) return;
+  const todo = db.prepare('SELECT id, name FROM repos WHERE readme IS NULL AND stars >= ? ORDER BY stars DESC').all(readmes);
+  const set = db.prepare('UPDATE repos SET readme = ?, vec = NULL WHERE id = ?');
+  let n = 0;
+  const readmeWorker = async () => {
+    for (let batch = todo.splice(0, 40); batch.length; batch = todo.splice(0, 40)) {
+      checkSpace(path);
+      const data = await graphql(`{ ${batch.map((r, i) => { const [o, name] = r.name.split('/'); return `r${i}: repository(owner: ${JSON.stringify(o)}, name: ${JSON.stringify(name)}) { object(expression: "HEAD:README.md") { ... on Blob { text } } }`; }).join(' ')} }`, { partial: true });
+      db.exec('BEGIN');
+      batch.forEach((r, i) => set.run(excerpt(data?.[`r${i}`]?.object?.text), r.id));
+      db.exec('COMMIT');
+      if ((n += batch.length) % 2000 < 40) log(`${n} README excerpts`);
+    }
+  };
+  await Promise.all(Array.from({ length: AT_ONCE }, readmeWorker));
+}
+
+/** The first sentences of a README, without badges, code, tables or link addresses. */
+export function excerpt(md) {
+  const text = plainText((md ?? '').slice(0, 20_000).replace(/```[\s\S]*?(```|$)/g, ' '))
+    .replace(/https?:\/\/\S+/g, ' ').replace(/^\s*[|>].*$/gm, ' ').replace(/[#*_`~=]+/g, ' ').replace(/&\w+;/g, ' ');
+  return clip(text, 600);
+}
+
+export async function embed(texts, kind) {
+  const res = await fetch(`${OLLAMA}/api/embed`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(120_000),
+    body: JSON.stringify({ model: MODEL, input: texts.map((t) => `search_${kind}: ${t}`), truncate: true }),
+  });
+  if (!res.ok) throw new Error(`Ollama answered ${res.status}`);
+  return (await res.json()).embeddings.map(pack);
+}
+/** Cut to DIMS, scaled to length 1, one signed byte per number. */
+export function pack(v) {
+  const cut = v.slice(0, DIMS);
+  const size = Math.hypot(...cut) || 1;
+  return Int8Array.from(cut, (x) => Math.round(Math.max(-1, Math.min(1, x / size)) * 127));
+}
+
+export async function addVectors(db, log) {
+  try { await embed(['test'], 'query'); } catch { log(`No meaning search: start Ollama and run "ollama pull ${MODEL}", then run this again. Keyword search works without it.`); return; }
+  const next = db.prepare('SELECT id, name, description, topics, readme FROM repos WHERE vec IS NULL ORDER BY stars DESC LIMIT 64');
+  const set = db.prepare('UPDATE repos SET vec = ? WHERE id = ?');
+  let n = 0;
+  for (let rows = next.all(); rows.length; rows = next.all()) {
+    const vectors = await embed(rows.map((r) => `${r.name.split('/')[1].replace(/[-_.]/g, ' ')}. ${r.description ?? ''} ${r.topics ?? ''}. ${clip(r.readme, 400)}`), 'document');
+    db.exec('BEGIN');
+    rows.forEach((r, i) => set.run(new Uint8Array(vectors[i].buffer), r.id));
+    db.exec('COMMIT');
+    if ((n += rows.length) % 6400 === 0) log(`${n} compared by meaning`);
+  }
+}
+
+const STOP = new Set('a an and are as at be by for from i in into is it like make my of on or that the to wanna want with app'.split(' '));
+export const ftsQuery = (text) => [...new Set(text.toLowerCase().match(/[\p{L}\p{N}+#]+/gu) ?? [])].filter((w) => !STOP.has(w)).map((w) => `"${w}"`).join(' OR ');
+
+/** Merges keyword and meaning results by rank, with a small nudge for popularity. */
+export async function similar(db, query, { limit = 12, embedder = embed } = {}) {
+  const scores = new Map();
+  const add = (id, rank, weight, how) => { const s = scores.get(id) ?? { score: 0, how: [] }; s.score += weight / (rank + 20); s.how.push(how); scores.set(id, s); };
+  const match = ftsQuery(query);
+  if (match) db.prepare('SELECT rowid id FROM words WHERE words MATCH ? ORDER BY bm25(words, 3, 5, 5, 1) LIMIT 150').all(match).forEach((r, i) => add(r.id, i, 1, 'words'));
+  let meaning = false;
+  let why = 'the index has no meaning data yet';
+  if (db.prepare('SELECT 1 FROM repos WHERE vec IS NOT NULL LIMIT 1').get()) {
+    try {
+      const [q] = await embedder([query], 'query');
+      const best = [];
+      for (const { id, vec } of db.prepare('SELECT id, vec FROM repos WHERE vec IS NOT NULL').iterate()) {
+        let dot = 0;
+        for (let i = 0; i < DIMS; i++) dot += q[i] * ((vec[i] << 24) >> 24);
+        if (best.length < 150 || dot > best.at(-1).dot) { best.push({ id, dot }); if (best.length > 600) { best.sort((a, b) => b.dot - a.dot); best.length = 150; } }
+      }
+      best.sort((a, b) => b.dot - a.dot).slice(0, 150).forEach((b, i) => add(b.id, i, 1.3, 'meaning'));
+      meaning = true;
+    } catch { why = 'Ollama is not running'; }
+  }
+  const get = db.prepare('SELECT name, stars, language, license, pushed, description, topics FROM repos WHERE id = ?');
+  const rows = [...scores].map(([id, s]) => ({ ...get.get(id), how: s.how, score: s.score }));
+  for (const r of rows) r.score += Math.log10((r.stars ?? 0) + 1) * 0.0015;
+  return { meaning, why, rows: rows.sort((a, b) => b.score - a.score).slice(0, limit) };
+}
+
+export function indexInfo(db, path = indexPath()) {
+  const r = db.prepare('SELECT count(*) repos, min(stars) lowest, count(readme) readmes, count(vec) vectors FROM repos').get();
+  const at = db.prepare('SELECT max(at) at FROM done').get().at;
+  return { ...r, at, mb: path !== ':memory:' && existsSync(path) ? Math.round(statSync(path).size / 2 ** 20) : 0 };
+}
