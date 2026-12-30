@@ -59,3 +59,35 @@ test('search text cannot break the query, and excerpts are clean', async () => {
   assert.equal(ftsQuery('I wanna make a 2D puzzle game like LIMBO'), '"2d" OR "puzzle" OR "game" OR "limbo"');
   assert.equal(excerpt('# Title\n[![b](x)](y) See [docs](z).\n```js\ncode\n```\n| a | b |\nReal text https://x.y'), 'Title See docs. Real text');
 });
+
+test('several phrasings of one need are searched together', async () => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/jelly', 2000, 'Free software media system'), row('b/tv', 2000, 'TV remote'), row('c/other', 2000, 'Spreadsheet')]);
+  assert.equal((await similar(db, 'watch films on the tv', off)).rows[0].name, 'b/tv');
+  const { rows } = await similar(db, 'watch films on the tv | media system | free media software', off);
+  assert.deepEqual(rows.map((r) => r.name), ['a/jelly', 'b/tv']);
+  let asked;
+  saveRepos(db, []);
+  db.prepare('UPDATE repos SET vec = ?').run(new Uint8Array(DIMS));
+  await similar(db, ' one | two || one ', { embedder: async (t) => { asked = t; return t.map(() => new Int8Array(DIMS)); } });
+  assert.deepEqual(asked, ['one', 'two']);
+});
+
+test('fame breaks ties but does not beat a real match', async () => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/small', 1000, 'Offline recipe manager'), row('b/big', 9000, 'Offline recipe manager'), row('c/giant', 450_000, 'Learn to code, with one recipe')]);
+  assert.deepEqual((await similar(db, 'offline recipe manager', off)).rows.map((r) => r.name).slice(0, 1), ['b/big']);
+  saveRepos(db, [row('d/plain', 1000, 'Sheet music viewer'), row('e/huge', 450_000, 'Everything about computers')]);
+  assert.deepEqual((await similar(db, 'sheet music', off)).rows.map((r) => r.name), ['d/plain']);
+});
+
+test('a repository without meaning data can still be found by its words', async () => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/new', 1000, 'Tide tables'), row('b/x', 1000, 'Plot data'), row('c/y', 1000, 'Parse text')]);
+  const vec = (i) => new Uint8Array(pack(Array.from({ length: DIMS }, (_, j) => (j === i ? 1 : 0.5))).buffer);
+  db.prepare("UPDATE repos SET vec = ? WHERE name = 'b/x'").run(vec(0));
+  db.prepare("UPDATE repos SET vec = ? WHERE name = 'c/y'").run(vec(1));
+  const { rows, meaning } = await similar(db, 'tide tables', { embedder: async () => [pack(Array(DIMS).fill(1))] });
+  assert.equal(meaning, true);
+  assert.equal(rows[0].name, 'a/new');
+});

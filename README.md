@@ -69,7 +69,7 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 | `shipped <app or folder> ...` | Spots frameworks and libraries in an installed app or game |
 | `web <url> ...` | Spots frameworks and libraries in a website's scripts |
 | `projects "<query>" ...` | Finds similar GitHub projects |
-| `similar "<description>" ...` | Finds popular repositories by meaning, in a local index |
+| `similar "<wish> \| <phrasing> \| ..." ...` | Finds popular repositories by meaning, in a local index |
 | `index` | Builds or refreshes that index |
 | `stack <owner/repo> ...` | Lists the technologies a project uses |
 | `skills "<technology>" ...` | Finds skills for each technology separately, and names those without one |

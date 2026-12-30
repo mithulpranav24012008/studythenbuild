@@ -41,12 +41,12 @@ Pick the sources that fit the request. Many requests need more than one row:
 
 For every kind of project, also search open source two ways, and search the web for how teams built the hard features:
 
-- `scout similar "<description>" ...` searches a local index of popular GitHub repositories by meaning. Describe what you want in a sentence, one per hard feature: it finds projects that use other words for the same thing. If there is no index yet, offer to build it (see below) and go on without it.
+- `scout similar "<wish> | <phrasing> | <phrasing> | <phrasing>" ...` searches a local index of popular GitHub repositories by meaning. Use one argument per need: the whole product, then each hard feature. Always add 3 phrasings after the wish, each 5 to 12 words, written the way a project describes itself, with the usual technical names: `"watch my own movies on the tv | self-hosted media server for movies and series | home theater software for streaming a personal video library | open source media center"`. The wish alone finds far less, because projects rarely use a user's everyday words. If there is no index yet, offer to build it (see below) and go on without it.
 - `scout projects "<query>" ...` searches GitHub itself by keyword. Use it for small, new or niche projects, which the index leaves out.
 
 Search tips:
 
-- Use 3 to 6 queries of 2 to 4 words: the whole product, each hard feature, and likely technologies. `projects` needs every word to match, so long queries find nothing; `similar` works best with a full sentence.
+- Use 3 to 6 queries of 2 to 4 words: the whole product, each hard feature, and likely technologies. `projects` needs every word to match, so long queries find nothing; `similar` works best with full phrases.
 - `scout games` tags find far better games than words do. Use 1 to 3 tags per run, since all must match.
 - `scout installed "<name>" ...` checks whether products you found are already on this computer (`--games` lists all games). Look only for relevant names: the user's app list is private.
 

@@ -158,31 +158,50 @@ export async function addVectors(db, log) {
 const STOP = new Set('a an and are as at be by for from i in into is it like make my of on or that the to wanna want with app'.split(' '));
 export const ftsQuery = (text) => [...new Set(text.toLowerCase().match(/[\p{L}\p{N}+#]+/gu) ?? [])].filter((w) => !STOP.has(w)).map((w) => `"${w}"`).join(' OR ');
 
-/** Merges keyword and meaning results by rank, with a small nudge for popularity. */
-export async function similar(db, query, { limit = 12, embedder = embed } = {}) {
-  const scores = new Map();
-  const add = (id, rank, weight, how) => { const s = scores.get(id) ?? { score: 0, how: [] }; s.score += weight / (rank + 20); s.how.push(how); scores.set(id, s); };
-  const match = ftsQuery(query);
-  if (match) db.prepare('SELECT rowid id FROM words WHERE words MATCH ? ORDER BY bm25(words, 3, 5, 5, 1) LIMIT 150').all(match).forEach((r, i) => add(r.id, i, 1, 'words'));
-  let meaning = false;
+// How much each part counts next to closeness of meaning (0 to 1). Chosen on 30 test descriptions and
+// confirmed on 30 others. Stars stop counting at 50,000, or famous repositories turn up everywhere.
+const WORDS = 0.2;
+const STARS = 0.1;
+const fame = (stars) => Math.min(1.7, Math.log10((stars ?? 0) + 1) - 3);
+
+/**
+ * Finds repositories for one need. People rarely use the words a project uses about itself, so the text
+ * may hold several phrasings, "wish | how a project would say it | another way"; their scores are averaged.
+ */
+export async function similar(db, text, { limit = 12, embedder = embed } = {}) {
+  const phrasings = [...new Set(text.split('|').map((p) => p.trim()).filter(Boolean))];
+  if (!phrasings.length) return { meaning: false, why: 'the description is empty', rows: [] };
+  const words = new Map();
+  const match = db.prepare('SELECT rowid id, -bm25(words, 3, 5, 5, 1) score FROM words WHERE words MATCH ?');
+  for (const query of phrasings.map(ftsQuery).filter(Boolean)) {
+    const found = match.all(query);
+    const best = found.reduce((a, r) => Math.max(a, r.score), 0) || 1;
+    for (const r of found) words.set(r.id, (words.get(r.id) ?? 0) + r.score / best / phrasings.length);
+  }
+  const close = new Map();
   let why = 'the index has no meaning data yet';
   if (db.prepare('SELECT 1 FROM repos WHERE vec IS NOT NULL LIMIT 1').get()) {
     try {
-      const [q] = await embedder([query], 'query');
-      const best = [];
+      const vectors = await embedder(phrasings, 'query');
+      const sum = new Float64Array(DIMS);
+      for (const v of vectors) for (let i = 0; i < DIMS; i++) sum[i] += v[i] / vectors.length / 127 ** 2;
       for (const { id, vec } of db.prepare('SELECT id, vec FROM repos WHERE vec IS NOT NULL').iterate()) {
         let dot = 0;
-        for (let i = 0; i < DIMS; i++) dot += q[i] * ((vec[i] << 24) >> 24);
-        if (best.length < 150 || dot > best.at(-1).dot) { best.push({ id, dot }); if (best.length > 600) { best.sort((a, b) => b.dot - a.dot); best.length = 150; } }
+        for (let i = 0; i < DIMS; i++) dot += sum[i] * ((vec[i] << 24) >> 24);
+        close.set(id, dot);
       }
-      best.sort((a, b) => b.dot - a.dot).slice(0, 150).forEach((b, i) => add(b.id, i, 1.3, 'meaning'));
-      meaning = true;
     } catch { why = 'Ollama is not running'; }
   }
+  const meaning = close.size > 0;
+  // A repository not yet compared by meaning counts as average, so its words can still bring it up.
+  const average = meaning ? [...close.values()].reduce((a, b) => a + b, 0) / close.size : 0;
+  const scored = [];
+  for (const { id, stars } of db.prepare('SELECT id, stars FROM repos').iterate()) {
+    if (!close.has(id) && !words.has(id)) continue;
+    scored.push({ id, score: (close.get(id) ?? average) + WORDS * (words.get(id) ?? 0) + STARS * fame(stars) });
+  }
   const get = db.prepare('SELECT name, stars, language, license, pushed, description, topics FROM repos WHERE id = ?');
-  const rows = [...scores].map(([id, s]) => ({ ...get.get(id), how: s.how, score: s.score }));
-  for (const r of rows) r.score += Math.log10((r.stars ?? 0) + 1) * 0.0015;
-  return { meaning, why, rows: rows.sort((a, b) => b.score - a.score).slice(0, limit) };
+  return { meaning, why, rows: scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ id, score }) => ({ ...get.get(id), score })) };
 }
 
 export function indexInfo(db, path = indexPath()) {

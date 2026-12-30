@@ -16,7 +16,7 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   scout.mjs shipped <app folder> [...]             frameworks and libraries marked in its files
   scout.mjs web <url> [...]                        frameworks and libraries named in a site's scripts
   scout.mjs projects "<query>" ["<query>" ...]     similar GitHub projects
-  scout.mjs similar "<description>" [...]           popular repositories that match by meaning (local index)
+  scout.mjs similar "<wish> | <phrasing> | ..." [...]  popular repositories that match by meaning (local index)
   scout.mjs index [--min-stars N] [--readmes N]    build or refresh that index; safe to stop and rerun
   scout.mjs stack <owner/repo> [...]               technologies a project uses
   scout.mjs skills "<technology>" [...]            skills for each technology, listed separately
@@ -350,7 +350,7 @@ async function findSimilar(queries, limit) {
   for (const q of queries) {
     const { rows, meaning, why } = await similar(db, q, { limit });
     console.log(`\n## ${q}${meaning ? '' : `  (keywords only: ${why})`}`);
-    for (const r of rows) console.log(`${r.name}  ${r.stars} stars  ${r.language ?? '?'}  ${r.license === 'NOASSERTION' ? 'custom license' : r.license ?? 'NO LICENSE'}  pushed ${r.pushed}  [${r.how.join('+')}]\n  ${clip(r.description, 150) || '(no description)'}`);
+    for (const r of rows) console.log(`${r.name}  ${r.stars} stars  ${r.language ?? '?'}  ${r.license === 'NOASSERTION' ? 'custom license' : r.license ?? 'NO LICENSE'}  pushed ${r.pushed}\n  ${clip(r.description, 150) || '(no description)'}`);
   }
   console.log(`\nSearched ${info.repos} repositories with ${info.lowest}+ stars, collected by ${info.at}. Smaller ones are not in the index: use "projects" for those.`);
   db.close();
