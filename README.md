@@ -1,4 +1,4 @@
-# skillscout
+# studythenbuild
 
 A `/search` skill for AI coding agents. Describe anything you want to build (website, app, game, tool, library, bot), and the agent researches it before writing code:
 
@@ -19,9 +19,9 @@ A `/search` skill for AI coding agents. Describe anything you want to build (web
 For Claude Code:
 
 ```bash
-git clone https://github.com/mithulpranav24012008/skillscout.git
+git clone https://github.com/mithulpranav24012008/studythenbuild.git
 mkdir -p ~/.claude/skills
-ln -s "$PWD/skillscout/skills/search" ~/.claude/skills/search
+ln -s "$PWD/studythenbuild/skills/search" ~/.claude/skills/search
 ```
 
 Start a new session, then type `/search` and what you want to make. For another agent, copy `skills/search` into the folder it reads skills from.

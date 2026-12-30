@@ -12,15 +12,15 @@ function install(dir, ...args) {
   const r = spawnSync(process.execPath, ['--import', here('./mock-fetch.mjs'), here('../skills/search/scripts/scout.mjs'), 'install', '--dir', dir, ...args], { encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: 'test' } });
   return { code: r.status, out: r.stdout + r.stderr };
 }
-const temp = () => join(mkdtempSync(join(tmpdir(), 'skillscout-')), 'skills');
+const temp = () => join(mkdtempSync(join(tmpdir(), 'studythenbuild-')), 'skills');
 
 test('installs a pinned skill, survives a dropped connection, never overwrites', () => {
   const dir = temp();
   const first = install(dir, pin('good'));
   assert.equal(first.code, 0, first.out);
-  assert.deepEqual(readdirSync(join(dir, 'good')).sort(), ['.skillscout.json', 'SKILL.md', 'scripts']);
+  assert.deepEqual(readdirSync(join(dir, 'good')).sort(), ['.studythenbuild.json', 'SKILL.md', 'scripts']);
   assert.ok(statSync(join(dir, 'good/scripts/run.sh')).mode & 0o100);
-  assert.equal(JSON.parse(readFileSync(join(dir, 'good/.skillscout.json'))).commit, 'a'.repeat(40));
+  assert.equal(JSON.parse(readFileSync(join(dir, 'good/.studythenbuild.json'))).commit, 'a'.repeat(40));
   const again = install(dir, pin('good'));
   assert.equal(again.code, 1);
   assert.match(again.out, /already exists/);

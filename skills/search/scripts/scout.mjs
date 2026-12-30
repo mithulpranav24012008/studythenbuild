@@ -57,7 +57,7 @@ async function request(url, headers, body) {
 }
 
 async function get(url, { auth = false, json = true, body } = {}) {
-  const headers = { 'user-agent': 'skillscout' };
+  const headers = { 'user-agent': 'studythenbuild' };
   if (auth && ghToken()) headers.authorization = `Bearer ${ghToken()}`;
   if (body) headers['content-type'] = 'application/json';
   const res = await request(url, headers, body);
@@ -405,7 +405,7 @@ async function install(ids, dir, acceptRisk) {
       mkdirSync(dirname(join(target, f.path)), { recursive: true });
       writeFileSync(join(target, f.path), f.data, { mode: f.exec ? 0o755 : 0o644 });
     }
-    writeFileSync(join(target, '.skillscout.json'), `${JSON.stringify({ source: s.id, path: s.dir, commit: s.sha, license: s.license }, null, 2)}\n`);
+    writeFileSync(join(target, '.studythenbuild.json'), `${JSON.stringify({ source: s.id, path: s.dir, commit: s.sha, license: s.license }, null, 2)}\n`);
     console.log(`installed ${name} -> ${target}  (${s.sha.slice(0, 10)}, ${s.license})`);
   }
 }
