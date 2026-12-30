@@ -14,6 +14,30 @@ A `/search` skill for AI coding agents. Describe anything you want to build (web
 4. Shows you the projects, the stack and the skills, and asks before installing.
 5. Builds your project using those skills.
 
+## Example
+
+This is the result of a real run:
+
+```
+/search I wanna make a habit tracker web app
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/demo-dark.png">
+  <img src="docs/demo-light.png" alt="The finished habit tracker, with sample data. Each habit is a chain of linked days ending in a large circle for today, above a map of the last year.">
+</picture>
+
+**What it studied.** Seven habit trackers, by reading the scripts of live web apps and the code of open source ones. Among them: [DoHabit](https://dohabit.app), Habitify, Habitica and [Iotawise](https://github.com/redpangilinan/iotawise).
+
+**What it learned.**
+
+- Two of the open source trackers count only back-to-back days, so a Monday, Wednesday and Friday habit would lose its streak every week.
+- In a [Hacker News discussion](https://news.ycombinator.com/item?id=40893866), people asked for days that end later than midnight and a way to mark past days.
+
+**What it chose.** React, TypeScript, Vite and Dexie, with no server or account. For skills: [datetime-correctness](https://github.com/ajwann/datetime-correctness) for the streak rules and [vitest](https://github.com/antfu/skills) for testing them, plus a design skill that was already installed. It turned down a skill with no license and one that was out of date.
+
+**What it built,** after a yes to that plan: streaks that respect days off and skipped days, a day that can end as late as 6 am, a map of the year, calendar reminders, backup and restore, and offline use. It tested the features in a browser and ran the streak tests in several time zones.
+
 ## Install
 
 For Claude Code:
