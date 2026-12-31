@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { DIMS, collect, excerpt, exportRepos, ftsQuery, importRepos, indexInfo, openIndex, pack, saveRepos, similar, splitRanges } from '../skills/search/scripts/repos.mjs';
+import { DIMS, collect, excerpt, exportRepos, ftsQuery, importRepos, indexInfo, openIndex, outdated, pack, refreshRepos, saveRepos, similar, splitRanges } from '../skills/search/scripts/repos.mjs';
 
 // Tests never reach a real Ollama: this stands for one that is not running.
 const off = { embedder: async () => { throw new Error('off'); } };
@@ -142,4 +142,55 @@ test('similar downloads the index once, and says what to do when it cannot', asy
   const again = run(path, missing);
   assert.equal(again.stderr, '');
   assert.match(again.stdout, /a\/notes/);
+});
+
+const node = (name, stars, description) => ({ nameWithOwner: name, description, stargazerCount: stars, pushedAt: '2026-01-01T00:00:00Z', primaryLanguage: null, licenseInfo: null, repositoryTopics: { nodes: [] } });
+const search = (nodes) => async (q) => ({ search: /repositoryCount/.test(q) ? { repositoryCount: q.includes('stars:>=16000') ? nodes.length : 0 } : { pageInfo: { hasNextPage: false }, nodes } });
+
+test('an update keeps meaning data for unchanged text, drops what is gone, and refuses a bad answer', async () => {
+  const db = await openIndex(':memory:');
+  const names = ['a/a', 'a/b', 'a/c', 'a/d', 'a/e', 'a/gone'];
+  saveRepos(db, names.map((n) => ({ ...row(n, 20_000, 'Same text'), language: null, license: null })));
+  db.prepare('UPDATE repos SET vec = ?').run(new Uint8Array(DIMS));
+  const options = { minStars: 16_000, log: () => {}, path: ':memory:' };
+  await assert.rejects(refreshRepos(db, { ...options, graphql: search([node('a/a', 30_000, 'Same text')]) }), /something is wrong/);
+  assert.equal(db.prepare('SELECT count(*) c FROM repos').get().c, 6);
+  db.exec('DELETE FROM done');
+  await refreshRepos(db, { ...options, graphql: search(names.slice(0, 5).map((n) => node(n, 30_000, n === 'a/b' ? 'New text' : 'Same text'))) });
+  assert.deepEqual(db.prepare('SELECT name, stars, vec IS NULL redo FROM repos ORDER BY name').all().map((r) => `${r.name} ${r.stars} ${r.redo}`), ['a/a 30000 0', 'a/b 30000 1', 'a/c 30000 0', 'a/d 30000 0', 'a/e 30000 0']);
+  assert.equal((await similar(db, 'gone', off)).rows.length, 0);
+});
+
+test('only an old ready-made index counts as outdated', async () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'studythenbuild-')), 'x.db');
+  assert.equal(await outdated(path, openIndex), null);
+  const db = await openIndex(path);
+  db.exec("INSERT INTO done VALUES ('ready-made', '2020-01-01')");
+  assert.equal(await outdated(path, openIndex), '2020-01-01');
+  db.exec("INSERT INTO done VALUES ('>=500', '2020-01-02')");
+  assert.equal(await outdated(path, openIndex), null);
+  db.exec("DELETE FROM done; INSERT INTO done VALUES ('ready-made', date('now'))");
+  assert.equal(await outdated(path, openIndex), null);
+  db.close();
+});
+
+test('similar replaces an old ready-made index with a newer one, and still answers when it cannot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'studythenbuild-'));
+  const { file } = await ready(dir);
+  const path = join(dir, 'old.db');
+  const old = await openIndex(path);
+  saveRepos(old, [row('old/notes', 3000, 'Old notes')]);
+  old.exec("INSERT INTO done VALUES ('ready-made', '2020-01-01')");
+  old.close();
+  const run = (body) => {
+    const mock = join(dir, 'mock2.mjs');
+    writeFileSync(mock, `import { readFileSync } from 'node:fs'; globalThis.fetch = async (u, o) => { if (!String(u).includes('releases/download')) throw new Error('offline'); ${body} };`);
+    return spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('../skills/search/scripts/scout.mjs', import.meta.url)), 'similar', 'notes'], { encoding: 'utf8', env: { ...process.env, STUDYTHENBUILD_INDEX: path, STUDYTHENBUILD_OLLAMA: 'off' } });
+  };
+  assert.match(run("throw new Error('offline')").stdout, /old\/notes/);
+  assert.match(run("return new Response('', { headers: { 'last-modified': 'Wed, 01 Jan 2020 00:00:00 GMT' } })").stdout, /old\/notes/);
+  const r = run(`return new Response(o.method === 'HEAD' ? '' : readFileSync(${JSON.stringify(file)}), { headers: { 'last-modified': new Date().toUTCString() } })`);
+  assert.match(r.stderr, /this month/);
+  assert.match(r.stdout, /a\/notes/);
+  assert.doesNotMatch(r.stdout, /old\/notes/);
 });

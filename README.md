@@ -96,6 +96,8 @@ Every `/search` looks in two databases on your computer before it goes online: o
 - It holds names, descriptions, topics, licenses and stars. It does not hold source code or README text.
 - `index` downloads the latest file. `index --rebuild` collects it yourself with `gh auth login`; it takes an hour or more, can be stopped and continued, and stops by itself before your disk gets full. `--min-stars 500` sets how far down it goes (1,000 by default), and `--readmes 1000` adds README excerpts to your own copy.
 
+Both lists are updated at the start of every month by [a job on GitHub](.github/workflows/update-lists.yml). When your copy is over 30 days old, the next `/search` downloads the new one by itself. An index you collected yourself is never replaced.
+
 Both need Node 22.13 or newer. Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text` on your computer, started for the search and stopped after it if it was not already running. Without it, keyword search still works. The files are in `~/.cache/studythenbuild`. Delete them whenever you like.
 
 Is your work listed and you want it removed? Open an issue.

@@ -46,7 +46,7 @@ export async function readSitemap(text) {
   return { places, repos: [...repos] };
 }
 
-export async function collectSkills(db, { repos, places, tree, graphql, log, path = skillsPath() }) {
+export async function collectSkills(db, { repos, places, tree, graphql, log, path = skillsPath(), seen }) {
   const isDone = db.prepare("SELECT 1 FROM done WHERE range = ? AND at > date('now', '-30 days')");
   const markDone = db.prepare("INSERT OR REPLACE INTO done VALUES (?, date('now'))");
   const put = db.prepare(`INSERT INTO skills (name, stars, place, license, description) VALUES (?, ?, ?, ?, ?)
@@ -73,6 +73,7 @@ export async function collectSkills(db, { repos, places, tree, graphql, log, pat
             if (!description) return; // without one, an agent could not use the skill either
             const name = f.name ? `${r.nameWithOwner}/${f.name}` : r.nameWithOwner;
             const place = places.get(name.toLowerCase()) ?? places.get(`${r.nameWithOwner}/${fm.name}`.toLowerCase()) ?? null;
+            seen?.add(name);
             put.run(name, r.stargazerCount, place, cleanText(fm.license).slice(0, 60) || (r.licenseInfo?.spdxId ?? null), description);
           });
         });
@@ -83,6 +84,54 @@ export async function collectSkills(db, { repos, places, tree, graphql, log, pat
     }
   };
   await Promise.all(Array.from({ length: 5 }, worker));
+}
+
+const repoOf = (skill) => skill.split('/').slice(0, 2).join('/').toLowerCase();
+
+/**
+ * Brings a ready-made index up to date. Only repositories that changed since then are read again; the
+ * others get their new stars and place. Skills and repositories that are gone are dropped.
+ */
+export async function refreshSkills(db, { repos, places, tree, graphql, log, path }) {
+  const { at, skills: before } = skillsInfo(db);
+  const since = new Date(Date.parse(at) - 2 * 864e5).toISOString();
+  const known = Map.groupBy(db.prepare('SELECT id, name FROM skills').all(), (s) => repoOf(s.name));
+  const all = [...new Set([...repos.map((r) => r.toLowerCase()), ...known.keys()])].filter((r) => /^[\w.-]+\/[\w.-]+$/.test(r));
+  const facts = db.prepare('UPDATE skills SET stars = ?, place = coalesce(?, place) WHERE id = ?');
+  const remove = db.prepare('DELETE FROM skills WHERE id = ?');
+  const read = [];
+  const queue = Array.from({ length: Math.ceil(all.length / 40) }, (_, i) => all.slice(i * 40, i * 40 + 40));
+  const worker = async () => {
+    for (let batch = queue.shift(); batch; batch = queue.shift()) {
+      const data = await graphql(`{ ${batch.map((r, i) => { const [o, n] = r.split('/'); return `r${i}: repository(owner: ${JSON.stringify(o)}, name: ${JSON.stringify(n)}) { nameWithOwner pushedAt stargazerCount isArchived }`; }).join(' ')} }`, { partial: true });
+      db.exec('BEGIN');
+      batch.forEach((repo, i) => {
+        const r = data[`r${i}`];
+        const mine = known.get(repo) ?? [];
+        if (!r || r.isArchived || r.nameWithOwner.toLowerCase() !== repo) for (const s of mine) remove.run(s.id); // gone, or renamed: read below under its new name
+        if (!r || r.isArchived) return;
+        const now = r.nameWithOwner.toLowerCase();
+        if (now === repo && mine.length && r.pushedAt < since) for (const s of mine) facts.run(r.stargazerCount, places.get(s.name.toLowerCase()) ?? null, s.id);
+        else read.push(now);
+      });
+      db.exec('COMMIT');
+    }
+  };
+  await Promise.all(Array.from({ length: 5 }, worker));
+  const changed = [...new Set(read)];
+  log(`${changed.length} of ${all.length} repositories are new or changed`);
+
+  const seen = new Set();
+  const failed = new Set();
+  const safeTree = (repo) => tree(repo).catch((e) => { failed.add(repo); if (failed.size > 20 + changed.length * 0.05) throw new Error(`too many repositories could not be read; the last was ${repo}: ${e.message}`); return []; });
+  await collectSkills(db, { repos: changed, places, tree: safeTree, graphql, log, path, seen });
+  db.exec('BEGIN');
+  for (const repo of changed) if (!failed.has(repo)) for (const s of known.get(repo) ?? []) if (!seen.has(s.name)) remove.run(s.id);
+  db.exec('COMMIT');
+  if (failed.size) log(`${failed.size} repositories could not be read and keep their old entries`);
+  log(`${dropCopies(db)} copies removed`);
+  const after = skillsInfo(db).skills;
+  if (after < before * 0.8) throw new Error(`only ${after} of ${before} skills are left, so something is wrong`);
 }
 
 /** Copies of one skill in several repositories: keep the most used one. */

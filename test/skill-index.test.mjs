@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { DIMS, pack } from '../skills/search/scripts/repos.mjs';
-import { cleanText, collectSkills, dropCopies, exportSkills, findSkills, importSkills, openSkills, readSitemap, skillsIn, skillsInfo } from '../skills/search/scripts/skills.mjs';
+import { cleanText, collectSkills, dropCopies, exportSkills, findSkills, importSkills, openSkills, readSitemap, refreshSkills, skillsIn, skillsInfo } from '../skills/search/scripts/skills.mjs';
 
 const off = { embedder: async () => { throw new Error('off'); } };
 const add = (db, name, description, stars = 10, place = null) => db.prepare('INSERT INTO skills (name, stars, place, license, description) VALUES (?, ?, ?, ?, ?)').run(name, stars, place, 'MIT', description);
@@ -110,4 +110,24 @@ test('the skills command uses the index first and goes online only for gaps', as
   assert.doesNotMatch(r.stdout, /online: o\/r\/vite/);
   assert.match(r.stdout, /## zod\nonline: o\/r\/zod/);
   assert.match(run('--live', 'vite').stdout, /online: o\/r\/vite/);
+});
+
+test('an update reads only what changed, and drops skills and repositories that are gone', async () => {
+  const db = await openSkills(':memory:');
+  for (const n of ['o/same/a', 'o/same/b', 'o/same/c', 'o/same/d', 'o/same/e', 'o/new/keep', 'o/new/dropped', 'o/broken/x', 'o/gone/x']) add(db, n, `About ${n}`);
+  db.exec("INSERT INTO done VALUES ('ready-made', '2026-12-01')");
+  db.prepare('UPDATE skills SET vec = ?').run(new Uint8Array(DIMS));
+  const pushed = { 'o/same': '2026-11-01T00:00:00Z', 'o/new': '2026-12-20T00:00:00Z', 'o/broken': '2026-12-20T00:00:00Z' };
+  const read = [];
+  await refreshSkills(db, {
+    repos: ['O/Same', 'o/new'], places: new Map([['o/same/a', 3]]), log: () => {}, path: ':memory:',
+    tree: async (r) => { read.push(r); if (r === 'o/broken') throw new Error('timeout'); return ['skills/keep/SKILL.md', 'skills/extra/SKILL.md']; },
+    graphql: async (q) => Object.fromEntries([...q.matchAll(/(r\d+): repository\(owner: "(.+?)", name: "(.+?)"\)/g)].map(([, k, o, n]) => [k, pushed[`${o}/${n}`] ? {
+      nameWithOwner: `${o}/${n}`, pushedAt: pushed[`${o}/${n}`], stargazerCount: 99, isArchived: false, licenseInfo: null,
+      f0: { text: '---\ndescription: Brand new\n---' }, f1: { text: '---\ndescription: About o/new/keep\n---' },
+    } : null])),
+  });
+  assert.deepEqual(read.sort(), ['o/broken', 'o/new']);
+  const rows = db.prepare('SELECT name, stars, place, vec IS NULL redo FROM skills ORDER BY name').all().map((r) => `${r.name} ${r.stars} ${r.place} ${r.redo}`);
+  assert.deepEqual(rows, ['o/broken/x 10 null 0', 'o/new/extra 99 null 1', 'o/new/keep 99 null 0', 'o/same/a 99 3 0', 'o/same/b 99 null 0', 'o/same/c 99 null 0', 'o/same/d 99 null 0', 'o/same/e 99 null 0']);
 });

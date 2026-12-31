@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { execFile, execFileSync } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, isAbout, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs, unescapeHtml } from './lib.mjs';
-import { addVectors, collect, exportRepos, importRepos, indexInfo, indexPath, openIndex, readyMade, similar, withOllama } from './repos.mjs';
-import { collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, skillText, skillsInfo } from './skills.mjs';
+import { addVectors, collect, exportRepos, importRepos, indexInfo, indexPath, openIndex, outdated, readyMade, refreshRepos, similar, withOllama } from './repos.mjs';
+import { collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, refreshSkills, skillText, skillsInfo, skillsPath } from './skills.mjs';
 
 const HELP = `scout - find similar products and projects, their stack, and skills for that stack
 
@@ -20,6 +20,7 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   scout.mjs similar "<wish> | <phrasing> | ..." [...]  popular repositories that match by meaning (local index)
   scout.mjs index [--skills]                       download the latest repository (or skill) index
   scout.mjs index --rebuild [--skills]             collect it yourself instead; safe to stop and rerun
+  scout.mjs index --update [--skills] --export F   write an updated copy of the published index to F
   scout.mjs stack <owner/repo> [...]               technologies a project uses
   scout.mjs skills "<technology>" [...]            skills for each technology: local index first, then online
   scout.mjs inspect <owner/repo/skill> [...]       read and check a skill, installs nothing
@@ -330,6 +331,9 @@ async function graphql(query, { partial = false } = {}) {
       const body = res.ok ? await res.json() : null;
       if (body?.data && (!body.errors || partial)) return body.data;
       why = body?.errors?.[0]?.message ?? `HTTP ${res.status}`;
+      // The hourly allowance is used up: wait for the next hour. That is not a failure.
+      const reset = res.headers.get('x-ratelimit-remaining') === '0' ? Number(res.headers.get('x-ratelimit-reset')) - Date.now() / 1000 + 5 : 0;
+      if (reset > 0) { await new Promise((r) => setTimeout(r, Math.min(reset, 3700) * 1000)); attempt--; continue; }
       const pause = Number(res.headers.get('retry-after')) || (res.status === 403 || /rate limit/i.test(why) ? 60 : 0);
       if (pause) await new Promise((r) => setTimeout(r, Math.min(pause, 900) * 1000));
     } catch (e) { if (e.final) throw e; why = e.message; }
@@ -342,6 +346,78 @@ async function download(kind, save) {
   const res = await fetch(readyMade(kind), { signal: AbortSignal.timeout(600_000) });
   if (!res.ok) throw new Error(`the ready-made ${kind} index could not be downloaded (HTTP ${res.status})`);
   await save(Buffer.from(await res.arrayBuffer()));
+}
+
+// Replaces a ready-made index that is over a month old, when a newer one is published. Never gets in the way of a search.
+async function freshen(kind, path, open, save) {
+  try {
+    const at = await outdated(path, open);
+    if (!at) return;
+    const res = await fetch(readyMade(kind), { method: 'HEAD', signal: AbortSignal.timeout(10_000) });
+    if (!res.ok || !(Date.parse(res.headers.get('last-modified')) > Date.parse(at) + 3 * 864e5)) return;
+    console.error(`Downloading this month's ${kind} index`);
+    await download(kind, save);
+  } catch (e) { console.error(`! the ${kind} index was not updated: ${e.message}`); }
+}
+
+// Every file path in a repository, read with git, which does not use up the hourly allowance.
+async function gitPaths(repo) {
+  const dir = mkdtempSync(join(tmpdir(), 'studythenbuild-git-'));
+  const git = (...args) => promisify(execFile)('git', args, { timeout: 120_000, maxBuffer: 256 * 2 ** 20, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'true' } });
+  try {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        await git('-c', 'credential.helper=', 'clone', '-q', '--bare', '--depth', '1', '--filter=blob:none', '--', `https://github.com/${repo}.git`, dir);
+        return (await git('-C', dir, 'ls-tree', '-r', '-z', '--name-only', 'HEAD')).stdout.split('\0').filter(Boolean);
+      } catch (e) {
+        if (/not found|could not read Username|Authentication failed|access blocked|Not a valid object name HEAD/i.test(e.stderr ?? '')) return []; // gone, private, blocked or empty
+        if (attempt === 2) throw e;
+        await new Promise((r) => setTimeout(r, 5000 * 3 ** attempt));
+      }
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** For the monthly job: starts from the published index, reads what changed, and writes a new file. */
+async function updateIndex(kind, minStars, file) {
+  if (!file) throw new Error('--update needs --export FILE');
+  if (!ghToken()) throw new Error('updating needs a GitHub login; run "gh auth login"');
+  const started = Date.now();
+  const log = (m) => console.log(`${Math.round((Date.now() - started) / 1000)}s  ${m}`);
+  const dir = mkdtempSync(join(tmpdir(), 'studythenbuild-'));
+  const path = join(dir, 'work.db');
+  let db;
+  try {
+    if (kind === 'skills') {
+      if (!existsSync(indexPath())) await download('repos', importRepos);
+      await download('skills', (data) => importSkills(data, path));
+      db = await openSkills(path);
+      await refreshSkills(db, { ...await skillRepos(), tree: gitPaths, graphql, log, path });
+      await withOllama(() => addVectors(db, log, { table: 'skills', text: skillText }));
+    } else {
+      await download('repos', (data) => importRepos(data, path));
+      db = await openIndex(path);
+      await refreshRepos(db, { graphql, minStars, log, path });
+      await withOllama(() => addVectors(db, log));
+    }
+    db.prepare("INSERT OR REPLACE INTO done VALUES ('updated', date('now'))").run();
+    const missing = db.prepare(`SELECT count(*) c FROM ${kind} WHERE vec IS NULL`).get().c;
+    if (missing) throw new Error(`${missing} entries have no meaning data; is Ollama running?`);
+    console.log(`${(kind === 'skills' ? exportSkills : exportRepos)(db, resolve(file))} ${kind} written to ${resolve(file)}`);
+  } finally { db?.close(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+// The repositories to read skills from: the skills.sh sitemap, and popular ones about skills that it may not list.
+async function skillRepos() {
+  const { repos, places } = await readSitemap(async (u) => (await get(u, { json: false })).toString('utf8'));
+  const known = new Set(repos);
+  if (existsSync(indexPath())) {
+    const index = await openIndex();
+    for (const { name } of index.prepare("SELECT name FROM repos WHERE topics LIKE '%-skills%' OR topics LIKE '%skill-md%' OR description LIKE '%agent skill%' OR description LIKE '%claude%skill%' ORDER BY stars DESC").all()) if (!known.has(name.toLowerCase())) repos.push(name);
+    index.close();
+  }
+  return { repos, places };
 }
 
 async function refreshIndex(file) {
@@ -368,6 +444,7 @@ async function findSimilar(queries, limit) {
     console.error('Downloading the ready-made repository index, once');
     try { await download('repos', importRepos); } catch (e) { throw new Error(`there is no local index: ${e.message}. Use "projects", which searches GitHub directly`); }
   }
+  await freshen('repos', indexPath(), openIndex, importRepos);
   const db = await openIndex();
   const info = indexInfo(db);
   const found = await withOllama(async () => { const all = []; for (const q of queries) all.push({ q, ...await similar(db, q, { limit }) }); return all; });
@@ -407,13 +484,7 @@ async function buildSkills(rebuild, file) {
       if (!ghToken()) throw new Error('collecting skills needs a GitHub login; run "gh auth login"');
       const started = Date.now();
       const log = (m) => console.log(`${Math.round((Date.now() - started) / 1000)}s  ${m}`);
-      const { repos, places } = await readSitemap(async (u) => (await get(u, { json: false })).toString('utf8'));
-      const known = new Set(repos);
-      if (existsSync(indexPath())) { // popular repositories about skills that the directory may not list
-        const index = await openIndex();
-        for (const { name } of index.prepare("SELECT name FROM repos WHERE topics LIKE '%-skills%' OR topics LIKE '%skill-md%' OR description LIKE '%agent skill%' OR description LIKE '%claude%skill%' ORDER BY stars DESC").all()) if (!known.has(name.toLowerCase())) repos.push(name);
-        index.close();
-      }
+      const { repos, places } = await skillRepos();
       log(`${repos.length} repositories to read`);
       // Collecting waits for GitHub and the meaning step for this computer, so they run side by side.
       await withOllama(async () => {
@@ -473,6 +544,7 @@ async function indexedSkills(terms, limit) {
   let note = '';
   try {
     if (!haveSkills()) { console.error('Downloading the ready-made skill index, once'); await download('skills', importSkills); }
+    await freshen('skills', skillsPath(), openSkills, importSkills);
     const db = await openSkills();
     try {
       const { at, skills: count } = skillsInfo(db);
@@ -595,7 +667,7 @@ async function install(ids, dir, acceptRisk) {
 try {
   const { values: o, positionals: [cmd, ...args] } = parseArgs({
     allowPositionals: true,
-    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, skills: { type: 'boolean' }, rebuild: { type: 'boolean' }, export: { type: 'string' }, live: { type: 'boolean' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
+    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, skills: { type: 'boolean' }, rebuild: { type: 'boolean' }, update: { type: 'boolean' }, export: { type: 'string' }, live: { type: 'boolean' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
   });
   const whole = (name, fallback) => { const v = o[name] === undefined ? fallback : Number(o[name]); if (!(Number.isInteger(v) && v >= 0)) throw new Error(`--${name} must be a whole number`); return v; };
   const limit = o.limit === undefined ? undefined : Number(o.limit);
@@ -604,6 +676,7 @@ try {
   else if (!['products', 'games', 'packages', 'installed', 'shipped', 'web', 'projects', 'similar', 'index', 'stack', 'skills', 'inspect', 'install'].includes(cmd)) throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   else if (cmd === 'games') await games(o.tag, args, limit);
   else if (cmd === 'installed') installed(args, o.games);
+  else if (cmd === 'index' && o.update) await updateIndex(o.skills ? 'skills' : 'repos', Math.max(50, whole('min-stars', 500)), o.export);
   else if (cmd === 'index' && o.skills) await buildSkills(o.rebuild, o.export);
   else if (cmd === 'index' && !o.rebuild && !o['min-stars'] && !o.readmes) await refreshIndex(o.export);
   else if (cmd === 'index') await buildIndex(Math.max(50, whole('min-stars', 1000)), whole('readmes', 0), o.export);

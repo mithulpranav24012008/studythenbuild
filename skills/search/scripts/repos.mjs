@@ -40,6 +40,8 @@ export const openIndex = (path = indexPath()) => openDb(path, `
     CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(name, description, topics, readme, content='repos', content_rowid='id', tokenize='porter unicode61');
     CREATE TRIGGER IF NOT EXISTS added AFTER INSERT ON repos BEGIN
       INSERT INTO words(rowid, name, description, topics, readme) VALUES (new.id, new.name, new.description, new.topics, new.readme); END;
+    CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON repos BEGIN
+      INSERT INTO words(words, rowid, name, description, topics, readme) VALUES ('delete', old.id, old.name, old.description, old.topics, old.readme); END;
     CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE OF name, description, topics, readme ON repos BEGIN
       INSERT INTO words(words, rowid, name, description, topics, readme) VALUES ('delete', old.id, old.name, old.description, old.topics, old.readme);
       INSERT INTO words(rowid, name, description, topics, readme) VALUES (new.id, new.name, new.description, new.topics, new.readme); END;`);
@@ -58,7 +60,7 @@ const clip = (s, n) => (s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
 const fields = 'nameWithOwner description stargazerCount pushedAt primaryLanguage { name } licenseInfo { spdxId } repositoryTopics(first: 15) { nodes { topic { name } } }';
 const toRow = (n) => ({
   name: n.nameWithOwner, stars: n.stargazerCount, language: n.primaryLanguage?.name ?? null, license: n.licenseInfo?.spdxId ?? null,
-  pushed: n.pushedAt?.slice(0, 10) ?? null, description: clip(n.description, 350), topics: n.repositoryTopics.nodes.map((t) => t.topic.name).join(' '),
+  pushed: n.pushedAt?.slice(0, 10) ?? null, description: cleanText(n.description, 350), topics: n.repositoryTopics.nodes.map((t) => t.topic.name).join(' '),
 });
 
 /** Star ranges that hold at most 1,000 repositories each, the most GitHub returns for one search. */
@@ -76,7 +78,7 @@ export function checkSpace(path) {
   if (freeBytes(path) < KEEP_FREE) throw new Error(`stopped: less than ${KEEP_FREE / 2 ** 20} MB of disk space is free. What was collected so far is kept.`);
 }
 
-export async function collect(db, { graphql, minStars, readmes, log, path = indexPath() }) {
+export async function collect(db, { graphql, minStars, readmes, log, path = indexPath(), seen }) {
   const filter = 'archived:false';
   const count = async (low, high) => (await graphql(`{ search(query: "stars:${label(low, high)} ${filter}", type: REPOSITORY, first: 1) { repositoryCount } }`)).search.repositoryCount;
   const isDone = db.prepare("SELECT 1 FROM done WHERE range = ? AND at > date('now', '-30 days')");
@@ -96,7 +98,9 @@ export async function collect(db, { graphql, minStars, readmes, log, path = inde
         for (let cursor = null; ;) {
           checkSpace(path);
           const { search } = await graphql(`{ search(query: "stars:${range} ${filter} sort:stars", type: REPOSITORY, first: 100${cursor ? `, after: "${cursor}"` : ''}) { pageInfo { hasNextPage endCursor } nodes { ... on Repository { ${fields} } } } }`);
-          saveRepos(db, search.nodes.filter((n) => n?.nameWithOwner).map(toRow));
+          const rows = search.nodes.filter((n) => n?.nameWithOwner).map(toRow);
+          saveRepos(db, rows);
+          for (const r of rows) seen?.add(r.name);
           if (!search.pageInfo.hasNextPage) break;
           cursor = search.pageInfo.endCursor;
         }
@@ -123,6 +127,20 @@ export async function collect(db, { graphql, minStars, readmes, log, path = inde
     }
   };
   await Promise.all(Array.from({ length: AT_ONCE }, readmeWorker));
+}
+
+/** Brings a ready-made index up to date: reads every repository again and drops those that are gone. */
+export async function refreshRepos(db, options) {
+  const before = db.prepare('SELECT name FROM repos').all();
+  const seen = new Set();
+  await collect(db, { ...options, seen });
+  if (seen.size < before.length * 0.8) throw new Error(`only ${seen.size} of ${before.length} repositories were found again, so something is wrong; nothing was changed`);
+  const remove = db.prepare('DELETE FROM repos WHERE name = ?');
+  let gone = 0;
+  db.exec('BEGIN');
+  for (const { name } of before) if (!seen.has(name)) { remove.run(name); gone++; }
+  db.exec('COMMIT');
+  options.log(`${gone} repositories removed: deleted, renamed, archived or fewer stars`);
 }
 
 /** The first sentences of a README, without badges, code, tables or link addresses. */
@@ -283,3 +301,13 @@ export const importRepos = (data, path = indexPath()) => readReady(data, path, {
   row: ([name, stars, language, license, pushed, description, topics]) => /^[\w.-]+\/[\w.-]+$/.test(name)
     && [name, Number(stars) || 0, textOrNull(language), textOrNull(license), /^\d{4}-\d\d-\d\d$/.test(pushed) ? pushed : null, cleanText(description), cleanText(topics, 800)],
 });
+
+/** The date of an index that came ready-made and is over 30 days old, or null. One collected here is never replaced. */
+export async function outdated(path, open) {
+  if (!existsSync(path)) return null;
+  const db = await open(path);
+  try {
+    const { at, own } = db.prepare("SELECT max(at) at, sum(range <> 'ready-made') own FROM done").get();
+    return at && !own && Date.now() - Date.parse(at) > 30 * 864e5 ? at : null;
+  } finally { db.close(); }
+}
