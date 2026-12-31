@@ -25,7 +25,9 @@ Mark the **hard features**: the ones that decide whether the project works, such
 
 ## 2. Find similar products
 
-Search in parallel. Shipped products come first, because they show what works for real users. Source repositories come second, because they show how to write it.
+**Start with the local index, every time.** Before any other search, run `scout similar` for the project and its hard features (how to phrase it is below). In step 4, `scout skills` does the same for skills. Then use the online sources for what an index cannot hold: shipped products, new projects, and gaps.
+
+Search the rest in parallel. Shipped products come first, because they show what works for real users. Source repositories come second, because they show how to write it.
 
 Pick the sources that fit the request. Many requests need more than one row:
 
@@ -93,7 +95,7 @@ Then choose one stack for the user's project, with a technology for every layer 
 Treat each technology in the chosen stack separately, whether it was observed or assumed. One general skill does not stand in for the rest. Add the hard features and the domain as entries of their own ("netcode", "stripe billing", "habit streaks").
 
 1. Check the skills you already have. An installed skill that fits a technology comes first.
-2. `scout skills "<technology>" "<technology>" ...` with every remaining entry at once, 1 to 3 words each. Each entry gets its own list, and the last lines name the entries without a skill or not searched. The directory allows about 30 a minute, so a long list may pause for up to a minute.
+2. `scout skills "<technology>" "<technology>" ...` with every remaining entry at once, 1 to 3 words each. It searches the local skill index first (downloaded once, about a minute), and goes online by itself only for entries with fewer than two skills of that name. Each entry gets its own list, best first: skills named after the technology, then `mentions it:`, then `close in meaning:`. The last two are leads to read, not answers. For a hard feature or an odd name, add phrasings: `"habit streaks | consecutive day counting across time zones | date and time correctness"`. The last lines name the entries without a skill or not searched. Add `--live` when the newest skills matter.
 3. For each entry without one, search again under other names: the parent or platform ("offline web" for IndexedDB), the job it does ("caching"), a close relative, or technology plus domain ("godot fps").
 4. `scout inspect <owner/repo/skill> ...` on the best 1 or 2 candidates per technology, many at once. Add `--full` for any you mean to recommend, and read its scripts at the pinned commit if it has any.
 5. Still nothing usable? Mark it "no skill" and plan to read that technology's official documentation, for the version you will install, before using it.

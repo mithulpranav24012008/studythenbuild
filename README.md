@@ -71,19 +71,34 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 | `projects "<query>" ...` | Finds similar GitHub projects |
 | `similar "<wish> \| <phrasing> \| ..." ...` | Finds popular repositories by meaning, in a local index |
 | `index` | Builds or refreshes that index |
+| `index --skills` | Refreshes the skill index |
 | `stack <owner/repo> ...` | Lists the technologies a project uses |
-| `skills "<technology>" ...` | Finds skills for each technology separately, and names those without one |
+| `skills "<technology>" ...` | Finds skills for each technology separately, in the local index first and then online, and names those without one |
 | `inspect <owner/repo/skill> ...` | Reads and checks a skill without installing it |
 | `install <owner/repo/skill@commit> ...` | Installs the exact version inspected |
 
-## The repository index
+## The local indexes
+
+Every `/search` looks in two databases on your computer before it goes online: one of agent skills, one of popular repositories.
+
+### Skills
+
+136,000 skills from GitHub, with their descriptions, licenses and popularity. The first `/search` downloads it (49 MB); there is nothing to set up.
+
+- It is an index, not a copy: it holds each skill's name and description and points to the original. A skill is always read and checked at its source before it is installed.
+- A technology with fewer than two skills by that name is also searched online.
+- `index --skills` downloads the latest file. `index --skills --rebuild` collects everything yourself, from the [skills.sh](https://www.skills.sh) sitemap and GitHub; it takes an hour or two and can be stopped and continued.
+- Listed here and want to be removed? Open an issue.
+
+### Repositories
 
 `scout.mjs index` collects popular GitHub repositories into a searchable database on your computer, so the agent can find projects by describing them. By default it takes every repository with 1,000 or more stars. Go lower with `--min-stars 500`, and add README excerpts with `--readmes 1000`.
 
 - It stores names, descriptions, topics, licenses and short README excerpts. It does not store source code.
-- It needs `gh auth login` and Node 22.13 or newer. It can take an hour or more, can be stopped and continued, and stops by itself before your disk gets full.
-- Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text`, on your computer. Without it, keyword search still works.
-- The file is `~/.cache/studythenbuild/repos.db`. Delete it whenever you like.
+- It needs `gh auth login`. It can take an hour or more, can be stopped and continued, and stops by itself before your disk gets full.
+- This one is not downloaded for you, because it is large. Until you build it, `/search` looks for projects online.
+
+Both need Node 22.13 or newer. Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text` on your computer, started for the search and stopped after it if it was not already running. Without it, keyword search still works. The files are in `~/.cache/studythenbuild`. Delete them whenever you like.
 
 ## Safety
 

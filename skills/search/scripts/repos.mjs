@@ -1,6 +1,7 @@
 // A local, searchable index of popular GitHub repositories: names, descriptions, topics and short
 // README excerpts, never source code. Keyword search uses SQLite. Search by meaning is added when
 // Ollama runs here with the model below; without it, keywords still work.
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, statSync, statfsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,21 +11,24 @@ export const MODEL = 'nomic-embed-text';
 export const DIMS = 256; // the model's vectors may be cut short; this keeps the index small
 const OLLAMA = process.env.OLLAMA_HOST?.startsWith('http') ? process.env.OLLAMA_HOST : 'http://127.0.0.1:11434';
 const AT_ONCE = 5; // requests to GitHub; many more would trip its limit on parallel work
-const KEEP_FREE = 600 * 2 ** 20;
+const KEEP_FREE = 300 * 2 ** 20;
 export const indexPath = () => process.env.STUDYTHENBUILD_INDEX || join(homedir(), '.cache/studythenbuild/repos.db');
 
-export async function openIndex(path = indexPath()) {
+export async function openDb(path, schema) {
   // Node warns that its built-in SQLite is experimental; that is noise here.
   const emit = process.emitWarning;
   process.emitWarning = () => {};
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); }
-  catch { throw new Error(`the repository index needs Node 22.13 or newer; this is ${process.version}. Everything else works without it`); }
+  catch { throw new Error(`the local index needs Node 22.13 or newer; this is ${process.version}. Everything else works without it`); }
   finally { process.emitWarning = emit; }
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
-  db.exec(`
-    PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ${schema}`);
+  return db;
+}
+
+export const openIndex = (path = indexPath()) => openDb(path, `
     CREATE TABLE IF NOT EXISTS repos (
       id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, stars INTEGER, language TEXT, license TEXT, pushed TEXT,
       description TEXT, topics TEXT, readme TEXT, vec BLOB);
@@ -35,8 +39,6 @@ export async function openIndex(path = indexPath()) {
     CREATE TRIGGER IF NOT EXISTS changed AFTER UPDATE OF name, description, topics, readme ON repos BEGIN
       INSERT INTO words(words, rowid, name, description, topics, readme) VALUES ('delete', old.id, old.name, old.description, old.topics, old.readme);
       INSERT INTO words(rowid, name, description, topics, readme) VALUES (new.id, new.name, new.description, new.topics, new.readme); END;`);
-  return db;
-}
 
 export function saveRepos(db, rows) {
   // Text that changed needs a new vector; stars and dates alone do not.
@@ -66,7 +68,7 @@ export async function splitRanges(count, low, high) {
 const label = (low, high) => (high === Infinity ? `>=${low}` : low === high ? `${low}` : `${low}..${high}`);
 
 const freeBytes = (path) => { const s = statfsSync(dirname(path)); return s.bavail * s.bsize; };
-function checkSpace(path) {
+export function checkSpace(path) {
   if (freeBytes(path) < KEEP_FREE) throw new Error(`stopped: less than ${KEEP_FREE / 2 ** 20} MB of disk space is free. What was collected so far is kept.`);
 }
 
@@ -134,6 +136,24 @@ export async function embed(texts, kind) {
   if (!res.ok) throw new Error(`Ollama answered ${res.status}`);
   return (await res.json()).embeddings.map(pack);
 }
+/**
+ * Runs `work` with Ollama available when it is installed here. If it was not running, it is started for
+ * this one job and stopped again, so nothing stays in memory. Set STUDYTHENBUILD_OLLAMA=off to prevent it.
+ */
+export async function withOllama(work) {
+  const up = () => fetch(`${OLLAMA}/api/version`, { signal: AbortSignal.timeout(1500) }).then((r) => r.ok, () => false);
+  let child;
+  if (process.env.STUDYTHENBUILD_OLLAMA !== 'off' && /\/\/(127\.0\.0\.1|localhost)[:/]?/.test(OLLAMA) && !await up()) {
+    child = spawn('ollama', ['serve'], { stdio: 'ignore' });
+    let gone = false;
+    child.on('error', () => { gone = true; }).on('exit', () => { gone = true; });
+    for (let i = 0; i < 60 && !gone && !await up(); i++) await new Promise((r) => setTimeout(r, 250));
+  }
+  const stop = () => child?.kill();
+  const quit = () => { stop(); process.exit(130); };
+  process.once('exit', stop).once('SIGINT', quit).once('SIGTERM', quit);
+  try { return await work(); } finally { stop(); process.off('exit', stop).off('SIGINT', quit).off('SIGTERM', quit); }
+}
 /** Cut to DIMS, scaled to length 1, one signed byte per number. */
 export function pack(v) {
   const cut = v.slice(0, DIMS);
@@ -141,13 +161,14 @@ export function pack(v) {
   return Int8Array.from(cut, (x) => Math.round(Math.max(-1, Math.min(1, x / size)) * 127));
 }
 
-export async function addVectors(db, log) {
+const repoText = (r) => `${r.name.split('/')[1].replace(/[-_.]/g, ' ')}. ${r.description ?? ''} ${r.topics ?? ''}. ${clip(r.readme, 400)}`;
+export async function addVectors(db, log, { table = 'repos', text = repoText } = {}) {
   try { await embed(['test'], 'query'); } catch { log(`No meaning search: start Ollama and run "ollama pull ${MODEL}", then run this again. Keyword search works without it.`); return; }
-  const next = db.prepare('SELECT id, name, description, topics, readme FROM repos WHERE vec IS NULL ORDER BY stars DESC LIMIT 64');
-  const set = db.prepare('UPDATE repos SET vec = ? WHERE id = ?');
+  const next = db.prepare(`SELECT * FROM ${table} WHERE vec IS NULL ORDER BY stars DESC LIMIT 64`);
+  const set = db.prepare(`UPDATE ${table} SET vec = ? WHERE id = ?`);
   let n = 0;
   for (let rows = next.all(); rows.length; rows = next.all()) {
-    const vectors = await embed(rows.map((r) => `${r.name.split('/')[1].replace(/[-_.]/g, ' ')}. ${r.description ?? ''} ${r.topics ?? ''}. ${clip(r.readme, 400)}`), 'document');
+    const vectors = await embed(rows.map(text), 'document');
     db.exec('BEGIN');
     rows.forEach((r, i) => set.run(new Uint8Array(vectors[i].buffer), r.id));
     db.exec('COMMIT');
@@ -164,15 +185,17 @@ const WORDS = 0.2;
 const STARS = 0.1;
 const fame = (stars) => Math.min(1.7, Math.log10((stars ?? 0) + 1) - 3);
 
+const REPOS = { table: 'repos', words: 'words', weigh: '3, 5, 5, 1', facts: 'stars', columns: 'name, stars, language, license, pushed, description, topics', popular: (r) => STARS * fame(r.stars) };
+
 /**
  * Finds repositories for one need. People rarely use the words a project uses about itself, so the text
  * may hold several phrasings, "wish | how a project would say it | another way"; their scores are averaged.
  */
-export async function similar(db, text, { limit = 12, embedder = embed } = {}) {
+export async function similar(db, text, { limit = 12, embedder = embed, kind = REPOS } = {}) {
   const phrasings = [...new Set(text.split('|').map((p) => p.trim()).filter(Boolean))];
   if (!phrasings.length) return { meaning: false, why: 'the description is empty', rows: [] };
   const words = new Map();
-  const match = db.prepare('SELECT rowid id, -bm25(words, 3, 5, 5, 1) score FROM words WHERE words MATCH ?');
+  const match = db.prepare(`SELECT rowid id, -bm25(${kind.words}, ${kind.weigh}) score FROM ${kind.words} WHERE ${kind.words} MATCH ?`);
   for (const query of phrasings.map(ftsQuery).filter(Boolean)) {
     const found = match.all(query);
     const best = found.reduce((a, r) => Math.max(a, r.score), 0) || 1;
@@ -180,12 +203,12 @@ export async function similar(db, text, { limit = 12, embedder = embed } = {}) {
   }
   const close = new Map();
   let why = 'the index has no meaning data yet';
-  if (db.prepare('SELECT 1 FROM repos WHERE vec IS NOT NULL LIMIT 1').get()) {
+  if (db.prepare(`SELECT 1 FROM ${kind.table} WHERE vec IS NOT NULL LIMIT 1`).get()) {
     try {
       const vectors = await embedder(phrasings, 'query');
       const sum = new Float64Array(DIMS);
       for (const v of vectors) for (let i = 0; i < DIMS; i++) sum[i] += v[i] / vectors.length / 127 ** 2;
-      for (const { id, vec } of db.prepare('SELECT id, vec FROM repos WHERE vec IS NOT NULL').iterate()) {
+      for (const { id, vec } of db.prepare(`SELECT id, vec FROM ${kind.table} WHERE vec IS NOT NULL`).iterate()) {
         let dot = 0;
         for (let i = 0; i < DIMS; i++) dot += sum[i] * ((vec[i] << 24) >> 24);
         close.set(id, dot);
@@ -196,12 +219,13 @@ export async function similar(db, text, { limit = 12, embedder = embed } = {}) {
   // A repository not yet compared by meaning counts as average, so its words can still bring it up.
   const average = meaning ? [...close.values()].reduce((a, b) => a + b, 0) / close.size : 0;
   const scored = [];
-  for (const { id, stars } of db.prepare('SELECT id, stars FROM repos').iterate()) {
+  for (const row of db.prepare(`SELECT id, ${kind.facts} FROM ${kind.table}`).iterate()) {
+    const { id } = row;
     if (!close.has(id) && !words.has(id)) continue;
-    scored.push({ id, score: (close.get(id) ?? average) + WORDS * (words.get(id) ?? 0) + STARS * fame(stars) });
+    scored.push({ id, close: close.get(id) ?? null, score: (close.get(id) ?? average) + WORDS * (words.get(id) ?? 0) + kind.popular(row) });
   }
-  const get = db.prepare('SELECT name, stars, language, license, pushed, description, topics FROM repos WHERE id = ?');
-  return { meaning, why, rows: scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ id, score }) => ({ ...get.get(id), score })) };
+  const get = db.prepare(`SELECT ${kind.columns} FROM ${kind.table} WHERE id = ?`);
+  return { meaning, why, rows: scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ id, score, close: c }) => ({ ...get.get(id), score, close: c })) };
 }
 
 export function indexInfo(db, path = indexPath()) {

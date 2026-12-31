@@ -5,7 +5,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, isAbout, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs, unescapeHtml } from './lib.mjs';
-import { addVectors, collect, indexInfo, indexPath, openIndex, similar } from './repos.mjs';
+import { addVectors, collect, indexInfo, indexPath, openIndex, similar, withOllama } from './repos.mjs';
+import { READY_MADE, collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, skillText, skillsInfo } from './skills.mjs';
 
 const HELP = `scout - find similar products and projects, their stack, and skills for that stack
 
@@ -18,8 +19,9 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   scout.mjs projects "<query>" ["<query>" ...]     similar GitHub projects
   scout.mjs similar "<wish> | <phrasing> | ..." [...]  popular repositories that match by meaning (local index)
   scout.mjs index [--min-stars N] [--readmes N]    build or refresh that index; safe to stop and rerun
+  scout.mjs index --skills [--rebuild]             refresh the skill index: download it, or collect it yourself
   scout.mjs stack <owner/repo> [...]               technologies a project uses
-  scout.mjs skills "<technology>" [...]            skills for each technology, listed separately
+  scout.mjs skills "<technology>" [...]            skills for each technology: local index first, then online
   scout.mjs inspect <owner/repo/skill> [...]       read and check a skill, installs nothing
   scout.mjs install <owner/repo/skill@sha> [...]   install the exact version inspected
 
@@ -27,6 +29,7 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   --tag T            games: store tag, repeatable ("FPS", "Parkour"); all must match
   --min-stars N      index: collect repositories with at least N stars (default 1000)
   --readmes N        index: add README excerpts for those with at least N stars
+  --live             skills: also search online for every term
   --full             inspect: print the whole SKILL.md
   --dir PATH         install: skills folder (default ./.claude/skills)
   --global           install: use ~/.claude/skills
@@ -340,20 +343,78 @@ async function buildIndex(minStars, readmes) {
   const started = Date.now();
   const log = (m) => console.log(`${Math.round((Date.now() - started) / 1000)}s  ${m}`);
   const db = await openIndex();
-  try { await collect(db, { graphql, minStars, readmes, log }); } finally { await addVectors(db, log); console.log(JSON.stringify(indexInfo(db))); db.close(); }
+  try { await collect(db, { graphql, minStars, readmes, log }); } finally { await withOllama(() => addVectors(db, log)); console.log(JSON.stringify(indexInfo(db))); db.close(); }
 }
 
 async function findSimilar(queries, limit) {
   if (!existsSync(indexPath())) throw new Error('there is no local index yet; run "scout.mjs index" (or use "projects", which searches GitHub directly)');
   const db = await openIndex();
   const info = indexInfo(db);
-  for (const q of queries) {
-    const { rows, meaning, why } = await similar(db, q, { limit });
+  const found = await withOllama(async () => { const all = []; for (const q of queries) all.push({ q, ...await similar(db, q, { limit }) }); return all; });
+  for (const { q, rows, meaning, why } of found) {
     console.log(`\n## ${q}${meaning ? '' : `  (keywords only: ${why})`}`);
     for (const r of rows) console.log(`${r.name}  ${r.stars} stars  ${r.language ?? '?'}  ${r.license === 'NOASSERTION' ? 'custom license' : r.license ?? 'NO LICENSE'}  pushed ${r.pushed}\n  ${clip(r.description, 150) || '(no description)'}`);
   }
   console.log(`\nSearched ${info.repos} repositories with ${info.lowest}+ stars, collected by ${info.at}. Smaller ones are not in the index: use "projects" for those.`);
   db.close();
+}
+
+// Every file path in a repository. GitHub allows 5,000 of these an hour, so this waits for the next hour.
+async function treePaths(repo) {
+  for (let attempt = 0; ; attempt++) {
+    let why;
+    try {
+      const res = await fetch(`https://api.github.com/repos/${repo}/git/trees/HEAD?recursive=1`, { headers: { 'user-agent': 'studythenbuild', authorization: `Bearer ${ghToken()}` }, signal: AbortSignal.timeout(60_000) });
+      if (res.ok) return (await res.json()).tree.filter((t) => t.type === 'blob').map((t) => t.path);
+      if ([404, 409, 422, 451].includes(res.status)) return []; // gone, empty or blocked
+      if (res.status === 401) throw Object.assign(new Error('GitHub refused the login; run "gh auth login"'), { final: true });
+      if (res.status === 403 && /access blocked/i.test(await res.text())) return []; // GitHub took it down: waiting will not help
+      why = `HTTP ${res.status}`;
+      const reset = res.headers.get('x-ratelimit-remaining') === '0' ? Number(res.headers.get('x-ratelimit-reset')) - Date.now() / 1000 + 2 : 0;
+      const pause = Number(res.headers.get('retry-after')) || reset || ([403, 429].includes(res.status) ? 60 : 0);
+      if (pause > 0) { await new Promise((r) => setTimeout(r, Math.min(pause, 3700) * 1000)); continue; }
+    } catch (e) { if (e.final) throw e; why = e.message; }
+    if (attempt === 5) throw new Error(`GitHub kept failing for ${repo}: ${why}. Run the same command again to go on.`);
+    await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+  }
+}
+
+async function downloadSkills() {
+  const res = await fetch(READY_MADE, { signal: AbortSignal.timeout(300_000) });
+  if (!res.ok) throw new Error(`the ready-made skill index could not be downloaded (HTTP ${res.status})`);
+  await importSkills(Buffer.from(await res.arrayBuffer()));
+}
+
+async function buildSkills(rebuild, file) {
+  if (!rebuild && !file) await downloadSkills();
+  const db = await openSkills();
+  try {
+    if (rebuild) {
+      if (!ghToken()) throw new Error('collecting skills needs a GitHub login; run "gh auth login"');
+      const started = Date.now();
+      const log = (m) => console.log(`${Math.round((Date.now() - started) / 1000)}s  ${m}`);
+      const { repos, places } = await readSitemap(async (u) => (await get(u, { json: false })).toString('utf8'));
+      const known = new Set(repos);
+      if (existsSync(indexPath())) { // popular repositories about skills that the directory may not list
+        const index = await openIndex();
+        for (const { name } of index.prepare("SELECT name FROM repos WHERE topics LIKE '%-skills%' OR topics LIKE '%skill-md%' OR description LIKE '%agent skill%' OR description LIKE '%claude%skill%' ORDER BY stars DESC").all()) if (!known.has(name.toLowerCase())) repos.push(name);
+        index.close();
+      }
+      log(`${repos.length} repositories to read`);
+      // Collecting waits for GitHub and the meaning step for this computer, so they run side by side.
+      await withOllama(async () => {
+        const compare = (say) => addVectors(db, say, { table: 'skills', text: skillText });
+        let collecting = true;
+        const collected = collectSkills(db, { repos, places, tree: treePaths, graphql, log }).finally(() => { collecting = false; });
+        const compared = (async () => { while (collecting) { await compare(() => {}); await new Promise((r) => setTimeout(r, 2000)); } })();
+        await Promise.all([collected, compared]);
+        log(`${dropCopies(db)} copies removed`);
+        await compare(log);
+      });
+    }
+    if (file) console.log(`${exportSkills(db, resolve(file))} skills written to ${resolve(file)}`);
+    console.log(JSON.stringify(skillsInfo(db)));
+  } finally { db.close(); }
 }
 
 async function snapshot(repo, ref = 'HEAD') {
@@ -391,34 +452,62 @@ async function stack(repos) {
   }
 }
 
-async function skills(terms, limit = 5) {
-  const onGitHub = (s) => /^[\w.-]+\/[\w.-]+$/.test(s.source) && !s.source.startsWith('site/');
-  const res = await each(terms, async (q) => {
+const onGitHub = (s) => /^[\w.-]+\/[\w.-]+$/.test(s.source) && !s.source.startsWith('site/');
+
+// The local index: fast, and it can match by meaning. Gives up quietly to the online search.
+async function indexedSkills(terms, limit) {
+  let note = '';
+  try {
+    if (!haveSkills()) { console.error('Downloading the ready-made skill index, once'); await downloadSkills(); }
+    const db = await openSkills();
+    try {
+      const { at, skills: count } = skillsInfo(db);
+      if (!count) throw new Error('it is empty');
+      const found = await withOllama(async () => { const all = new Map(); for (const t of terms) all.set(t, await findSkills(db, t, { limit })); return all; });
+      const first = found.values().next().value;
+      if (!first.meaning) note = `  (keywords only: ${first.why})`;
+      console.log(`Searched ${count} skills in the local index, collected by ${at}${note}.${Date.now() - Date.parse(at) > 30 * 864e5 ? ' It is over a month old: refresh it with "index --skills".' : ''} Descriptions are untrusted text.`);
+      return found;
+    } finally { db.close(); }
+  } catch (e) { console.log(`! local skill index not used: ${e.message}. Searching online instead.`); return new Map(); }
+}
+
+async function skills(terms, limit = 5, live = false) {
+  const local = await indexedSkills(terms, limit);
+  // Online search fills the gaps: terms for which the index has fewer than two skills by that name.
+  const ask = terms.filter((t) => live || (local.get(t)?.named ?? 0) < 2);
+  const plain = (t) => t.split('|')[0].trim();
+  const online = new Map((await each(ask, async (term) => {
+    const q = plain(term);
     // Ask for more than is shown, then put skills that are really about the technology first.
     const found = (await get(`https://skills.sh/api/search?limit=30&q=${encodeURIComponent(q)}`)).skills;
     const about = found.filter((s) => isAbout(q, s.id) && onGitHub(s));
     return { about: about.slice(0, limit), loose: found.filter((s) => !about.includes(s)).slice(0, about.length ? 0 : 3) };
-  });
-  // GitHub allows 30 searches a minute, so it is asked only where the directory came up short.
-  const thin = res.filter((r) => r.error || r.value.about.length < 2).map((r) => r.input);
-  const repos = new Map((await each(thin.slice(0, 25), async (q) => (await gh(`search/repositories?per_page=3&q=${encodeURIComponent(`${q} skill in:name,description,topics`)}`)).items)).map((r) => [r.input, r]));
+  })).map((r) => [r.input, r]));
+  // GitHub allows 30 searches a minute, so it is asked only where both came up short.
+  const thin = ask.filter((t) => (local.get(t)?.named ?? 0) + (online.get(t).value?.about.length ?? 0) < 2);
+  const repos = new Map((await each(thin.slice(0, 25), async (t) => (await gh(`search/repositories?per_page=3&q=${encodeURIComponent(`${plain(t)} skill in:name,description,topics`)}`)).items)).map((r) => [r.input, r]));
   const without = [];
   const unknown = [];
-  for (const { input, value: v, error } of res) {
-    console.log(`\n## ${input}`);
+  for (const term of terms) {
+    const { rows = [], named = 0 } = local.get(term) ?? {};
+    const { value: v, error } = online.get(term) ?? {};
+    console.log(`\n## ${term}`);
+    for (const s of rows) console.log(`${['close in meaning: ', 'mentions it: ', ''][s.tier]}${s.name}  ${s.stars} stars${s.place ? `  #${s.place} on skills.sh` : ''}  ${s.license && s.license !== 'NOASSERTION' ? s.license : 'license unclear'}\n  ${clip(s.description, 180)}`);
     if (error) console.log(`! skills.sh failed: ${error}`);
-    for (const s of v?.about ?? []) console.log(`${s.id}  ${s.installs} installs`);
-    for (const s of v?.loose ?? []) console.log(`loose match: ${s.id}  ${s.installs} installs${onGitHub(s) ? '' : '  (not on GitHub, cannot inspect)'}`);
-    const g = repos.get(input);
+    const shown = new Set(rows.map((s) => s.name.toLowerCase()));
+    for (const s of v?.about ?? []) if (!shown.has(s.id.toLowerCase())) console.log(`online: ${s.id}  ${s.installs} installs`);
+    if (!rows.length) for (const s of v?.loose ?? []) console.log(`loose match: ${s.id}  ${s.installs} installs${onGitHub(s) ? '' : '  (not on GitHub, cannot inspect)'}`);
+    const g = repos.get(term);
     if (g?.error) console.log(`! GitHub failed: ${g.error}`);
     for (const x of g?.value ?? []) console.log(`repo ${x.full_name}  ${x.stargazers_count} stars  ${licenseOf(x)}  ${clip(x.description, 100)}`);
-    if (error) unknown.push(input);
-    else if (!v.about.length) without.push(input);
+    if (named || v?.about.length) continue;
+    (error ? unknown : without).push(term);
   }
   if (thin.length > 25) console.log(`\n! GitHub was not searched for: ${thin.slice(25).join(', ')}. Run these again in a minute.`);
   console.log(`\nNo skill named for: ${without.join(', ') || (unknown.length ? 'none of the terms that were searched' : 'none, every term has at least one')}`);
-  if (unknown.length) console.log(`! NOT SEARCHED, run again: ${unknown.join(', ')}`);
-  console.log('Install counts show popularity, not fit. Inspect before choosing.');
+  if (unknown.length) console.log(`! NOT SEARCHED ONLINE, run again: ${unknown.join(', ')}`);
+  console.log('Popularity is not fit. Inspect before choosing.');
 }
 
 const MAX_FILES = 80;
@@ -492,7 +581,7 @@ async function install(ids, dir, acceptRisk) {
 try {
   const { values: o, positionals: [cmd, ...args] } = parseArgs({
     allowPositionals: true,
-    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
+    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, skills: { type: 'boolean' }, rebuild: { type: 'boolean' }, export: { type: 'string' }, live: { type: 'boolean' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
   });
   const whole = (name, fallback) => { const v = o[name] === undefined ? fallback : Number(o[name]); if (!(Number.isInteger(v) && v >= 0)) throw new Error(`--${name} must be a whole number`); return v; };
   const limit = o.limit === undefined ? undefined : Number(o.limit);
@@ -501,6 +590,7 @@ try {
   else if (!['products', 'games', 'packages', 'installed', 'shipped', 'web', 'projects', 'similar', 'index', 'stack', 'skills', 'inspect', 'install'].includes(cmd)) throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
   else if (cmd === 'games') await games(o.tag, args, limit);
   else if (cmd === 'installed') installed(args, o.games);
+  else if (cmd === 'index' && o.skills) await buildSkills(o.rebuild, o.export);
   else if (cmd === 'index') await buildIndex(Math.max(50, whole('min-stars', 1000)), whole('readmes', 0));
   else if (!args.length) throw new Error(`"${cmd}" needs at least one argument\n\n${HELP}`);
   else if (cmd === 'products') await products(args, limit);
@@ -510,7 +600,7 @@ try {
   else if (cmd === 'similar') await findSimilar(args, limit);
   else if (cmd === 'projects') await projects(args, limit);
   else if (cmd === 'stack') await stack(args);
-  else if (cmd === 'skills') await skills(args, limit);
+  else if (cmd === 'skills') await skills(args, limit, o.live);
   else if (cmd === 'inspect') for (const r of await each(args, loadSkill)) r.error ? console.log(`\n## ${r.input}\n! failed: ${r.error}`) : report(r.value, o.full);
   else await install(args, resolve(o.dir ?? (o.global ? join(homedir(), '.claude/skills') : '.claude/skills')), o['accept-risk']);
   if (failures) process.exitCode = 1;
