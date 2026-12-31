@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DIMS, collect, excerpt, ftsQuery, indexInfo, openIndex, pack, saveRepos, similar, splitRanges } from '../skills/search/scripts/repos.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { DIMS, collect, excerpt, exportRepos, ftsQuery, importRepos, indexInfo, openIndex, pack, saveRepos, similar, splitRanges } from '../skills/search/scripts/repos.mjs';
 
 // Tests never reach a real Ollama: this stands for one that is not running.
 const off = { embedder: async () => { throw new Error('off'); } };
@@ -90,4 +96,50 @@ test('a repository without meaning data can still be found by its words', async 
   const { rows, meaning } = await similar(db, 'tide tables', { embedder: async () => [pack(Array(DIMS).fill(1))] });
   assert.equal(meaning, true);
   assert.equal(rows[0].name, 'a/new');
+});
+
+const ready = async (dir) => {
+  const db = await openIndex(':memory:');
+  saveRepos(db, [row('a/notes', 2000, 'Local-first notes', 'markdown sync'), row('b/player', 900, 'Café media player')]);
+  db.prepare('UPDATE repos SET vec = ?, readme = ?').run(new Uint8Array(DIMS).fill(7), 'Long prose by its author');
+  db.prepare("INSERT INTO done VALUES ('x', '2026-12-31')").run();
+  const file = join(dir, 'repos.jsonl.gz');
+  assert.equal(exportRepos(db, file), 2);
+  return { db, file };
+};
+
+test('a ready-made file keeps everything but README text, and a broken one leaves the old index alone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'studythenbuild-'));
+  const { db, file } = await ready(dir);
+  assert.doesNotMatch(gunzipSync(readFileSync(file)).toString(), /Long prose/);
+  const path = join(dir, 'repos.db');
+  await importRepos(readFileSync(file), path);
+  await assert.rejects(importRepos(gzipSync('{"format":9}'), path), /does not know/);
+  const copy = await openIndex(path);
+  const all = (d) => d.prepare('SELECT name, stars, language, license, pushed, description, topics, hex(vec) v FROM repos').all().map((r) => ({ ...r }));
+  assert.deepEqual(all(copy), all(db));
+  assert.equal(indexInfo(copy).at, '2026-12-31');
+  copy.close();
+});
+
+test('similar downloads the index once, and says what to do when it cannot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'studythenbuild-'));
+  const { file } = await ready(dir);
+  const run = (path, body) => {
+    const mock = join(dir, 'mock.mjs');
+    writeFileSync(mock, `import { readFileSync } from 'node:fs'; globalThis.fetch = async (u) => { if (!String(u).includes('releases/download/skills-index/repos.jsonl.gz')) throw new Error('offline'); return ${body}; };`);
+    return spawnSync(process.execPath, ['--import', pathToFileURL(mock).href, fileURLToPath(new URL('../skills/search/scripts/scout.mjs', import.meta.url)), 'similar', 'notes'], { encoding: 'utf8', env: { ...process.env, STUDYTHENBUILD_INDEX: path, STUDYTHENBUILD_OLLAMA: 'off' } });
+  };
+  const good = `new Response(readFileSync(${JSON.stringify(file)}))`;
+  const missing = "new Response('', { status: 404 })";
+  const failed = run(join(dir, 'none.db'), missing);
+  assert.equal(failed.status, 2);
+  assert.match(failed.stderr, /HTTP 404.*projects/);
+  const path = join(dir, 'new.db');
+  const first = run(path, good);
+  assert.match(first.stderr, /Downloading/);
+  assert.match(first.stdout, /a\/notes/);
+  const again = run(path, missing);
+  assert.equal(again.stderr, '');
+  assert.match(again.stdout, /a\/notes/);
 });

@@ -297,3 +297,6 @@ export function isAbout(term, id) {
   const want = words(term).map(plain);
   return want.length > 0 && (want.every((w) => have.includes(w)) || (want.length > 1 && joined.includes(want.join(''))));
 }
+
+/** Plain one-line text: no line breaks, and no hidden characters that could carry instructions. */
+export const cleanText = (s, max = 400) => (s ?? '').replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, max);

@@ -1,14 +1,13 @@
 // A local, searchable index of agent skills: id, description, license and popularity, never the skill
 // itself. The list of repositories comes from the skills.sh sitemap; the text comes from GitHub.
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { gunzipSync, gzipSync } from 'node:zlib';
-import { frontmatter, isAbout, skillDirs } from './lib.mjs';
-import { DIMS, checkSpace, embed, openDb, similar } from './repos.mjs';
+import { join } from 'node:path';
+import { cleanText, frontmatter, isAbout, skillDirs } from './lib.mjs';
+import { checkSpace, embed, openDb, readReady, similar, writeReady } from './repos.mjs';
+export { cleanText };
 
 export const skillsPath = () => process.env.STUDYTHENBUILD_SKILLS || join(homedir(), '.cache/studythenbuild/skills.db');
-export const READY_MADE = 'https://github.com/mithulpranav24012008/studythenbuild/releases/download/skills-index/skills.jsonl.gz';
 const PER_REPO = 600; // a few repositories hold thousands of copied or generated skills
 
 export const openSkills = (path = skillsPath()) => openDb(path, `
@@ -23,9 +22,6 @@ export const openSkills = (path = skillsPath()) => openDb(path, `
   CREATE TRIGGER IF NOT EXISTS skill_changed AFTER UPDATE OF name, description ON skills BEGIN
     INSERT INTO skill_words(skill_words, rowid, name, description) VALUES ('delete', old.id, old.name, old.description);
     INSERT INTO skill_words(rowid, name, description) VALUES (new.id, new.name, new.description); END;`);
-
-/** Plain one-line text: no line breaks, and no hidden characters that could carry instructions. */
-export const cleanText = (s) => (s ?? '').replace(/[\p{Cc}\p{Cf}\p{Co}\p{Cn}]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 400);
 
 /** The skills in one repository, one entry per name: agents' mirror folders hold the same skill again. */
 export function skillsIn(paths) {
@@ -128,35 +124,12 @@ export function skillsInfo(db) {
   return { ...db.prepare("SELECT count(*) skills, count(vec) vectors, count(DISTINCT substr(name, 1, instr(substr(name, instr(name, '/') + 1) || '/', '/') + instr(name, '/') - 1)) repos FROM skills").get(), at: db.prepare('SELECT max(at) at FROM done').get().at };
 }
 
-export function exportSkills(db, file) {
-  const lines = [JSON.stringify({ format: 1, dims: DIMS, at: skillsInfo(db).at })];
-  for (const s of db.prepare('SELECT name, stars, place, license, description, vec FROM skills ORDER BY name').iterate()) lines.push(JSON.stringify([s.name, s.stars, s.place, s.license, s.description, s.vec && Buffer.from(s.vec).toString('base64')]));
-  writeFileSync(file, gzipSync(lines.join('\n'), { level: 9 }));
-  return lines.length - 1;
-}
+export const exportSkills = (db, file) => writeReady(file, skillsInfo(db).at,
+  db.prepare('SELECT name, stars, place, license, description, vec FROM skills ORDER BY name').iterate(), (s) => [s.name, s.stars, s.place, s.license, s.description]);
 
-/** Builds the local index from a ready-made file, in a new file that replaces the old one only when complete. */
-export async function importSkills(data, path = skillsPath()) {
-  const [head, ...lines] = gunzipSync(data, { maxOutputLength: 400 * 2 ** 20 }).toString('utf8').split('\n');
-  const { format, dims, at } = JSON.parse(head);
-  if (format !== 1 || dims !== DIMS || !/^\d{4}-\d\d-\d\d$/.test(at)) throw new Error('the ready-made skill index has a format this version does not know; update studythenbuild');
-  const part = `${path}.part`;
-  for (const end of ['', '-wal', '-shm']) rmSync(part + end, { force: true });
-  mkdirSync(dirname(path), { recursive: true });
-  const db = await openSkills(part);
-  try {
-    const put = db.prepare('INSERT OR IGNORE INTO skills (name, stars, place, license, description, vec) VALUES (?, ?, ?, ?, ?, ?)');
-    db.exec('BEGIN');
-    for (const line of lines) {
-      const [name, stars, place, license, description, vec] = JSON.parse(line);
-      if (!/^[\w.-]+\/[\w.-]+(\/[^\s@]+)?$/.test(name)) continue;
-      const bytes = vec ? Buffer.from(vec, 'base64') : null;
-      put.run(name, Number(stars) || 0, Number(place) || null, license ? cleanText(license) : null, cleanText(description), bytes?.length === DIMS ? new Uint8Array(bytes) : null);
-    }
-    db.prepare('INSERT INTO done VALUES (?, ?)').run('ready-made', at);
-    db.exec('COMMIT; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE');
-  } finally { db.close(); }
-  for (const end of ['-wal', '-shm']) rmSync(path + end, { force: true });
-  renameSync(part, path);
-}
+export const importSkills = (data, path = skillsPath()) => readReady(data, path, {
+  open: openSkills, sql: 'INSERT OR IGNORE INTO skills (name, stars, place, license, description, vec) VALUES (?, ?, ?, ?, ?, ?)',
+  row: ([name, stars, place, license, description]) => /^[\w.-]+\/[\w.-]+(\/[^\s@]+)?$/.test(name)
+    && [name, Number(stars) || 0, Number(place) || null, license ? cleanText(license) : null, cleanText(description)],
+});
 export const haveSkills = () => existsSync(skillsPath());

@@ -70,8 +70,8 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 | `web <url> ...` | Spots frameworks and libraries in a website's scripts |
 | `projects "<query>" ...` | Finds similar GitHub projects |
 | `similar "<wish> \| <phrasing> \| ..." ...` | Finds popular repositories by meaning, in a local index |
-| `index` | Builds or refreshes that index |
-| `index --skills` | Refreshes the skill index |
+| `index` | Downloads the latest version of that index |
+| `index --skills` | Downloads the latest skill index |
 | `stack <owner/repo> ...` | Lists the technologies a project uses |
 | `skills "<technology>" ...` | Finds skills for each technology separately, in the local index first and then online, and names those without one |
 | `inspect <owner/repo/skill> ...` | Reads and checks a skill without installing it |
@@ -88,17 +88,16 @@ Every `/search` looks in two databases on your computer before it goes online: o
 - It is an index, not a copy: it holds each skill's name and description and points to the original. A skill is always read and checked at its source before it is installed.
 - A technology with fewer than two skills by that name is also searched online.
 - `index --skills` downloads the latest file. `index --skills --rebuild` collects everything yourself, from the [skills.sh](https://www.skills.sh) sitemap and GitHub; it takes an hour or two and can be stopped and continued.
-- Listed here and want to be removed? Open an issue.
-
 ### Repositories
 
-`scout.mjs index` collects popular GitHub repositories into a searchable database on your computer, so the agent can find projects by describing them. By default it takes every repository with 1,000 or more stars. Go lower with `--min-stars 500`, and add README excerpts with `--readmes 1000`.
+118,000 GitHub repositories with 500 or more stars, so the agent can find projects by describing them. The first `/search` downloads it (38 MB).
 
-- It stores names, descriptions, topics, licenses and short README excerpts. It does not store source code.
-- It needs `gh auth login`. It can take an hour or more, can be stopped and continued, and stops by itself before your disk gets full.
-- This one is not downloaded for you, because it is large. Until you build it, `/search` looks for projects online.
+- It holds names, descriptions, topics, licenses and stars. It does not hold source code or README text.
+- `index` downloads the latest file. `index --rebuild` collects it yourself with `gh auth login`; it takes an hour or more, can be stopped and continued, and stops by itself before your disk gets full. `--min-stars 500` sets how far down it goes (1,000 by default), and `--readmes 1000` adds README excerpts to your own copy.
 
 Both need Node 22.13 or newer. Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text` on your computer, started for the search and stopped after it if it was not already running. Without it, keyword search still works. The files are in `~/.cache/studythenbuild`. Delete them whenever you like.
+
+Is your work listed and you want it removed? Open an issue.
 
 ## Safety
 

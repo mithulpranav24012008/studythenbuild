@@ -5,8 +5,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, isAbout, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs, unescapeHtml } from './lib.mjs';
-import { addVectors, collect, indexInfo, indexPath, openIndex, similar, withOllama } from './repos.mjs';
-import { READY_MADE, collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, skillText, skillsInfo } from './skills.mjs';
+import { addVectors, collect, exportRepos, importRepos, indexInfo, indexPath, openIndex, readyMade, similar, withOllama } from './repos.mjs';
+import { collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, skillText, skillsInfo } from './skills.mjs';
 
 const HELP = `scout - find similar products and projects, their stack, and skills for that stack
 
@@ -18,8 +18,8 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   scout.mjs web <url> [...]                        frameworks and libraries named in a site's scripts
   scout.mjs projects "<query>" ["<query>" ...]     similar GitHub projects
   scout.mjs similar "<wish> | <phrasing> | ..." [...]  popular repositories that match by meaning (local index)
-  scout.mjs index [--min-stars N] [--readmes N]    build or refresh that index; safe to stop and rerun
-  scout.mjs index --skills [--rebuild]             refresh the skill index: download it, or collect it yourself
+  scout.mjs index [--skills]                       download the latest repository (or skill) index
+  scout.mjs index --rebuild [--skills]             collect it yourself instead; safe to stop and rerun
   scout.mjs stack <owner/repo> [...]               technologies a project uses
   scout.mjs skills "<technology>" [...]            skills for each technology: local index first, then online
   scout.mjs inspect <owner/repo/skill> [...]       read and check a skill, installs nothing
@@ -27,8 +27,8 @@ const HELP = `scout - find similar products and projects, their stack, and skill
 
   --limit N          results (stores 8 each, projects 12 total, skills 5 per term)
   --tag T            games: store tag, repeatable ("FPS", "Parkour"); all must match
-  --min-stars N      index: collect repositories with at least N stars (default 1000)
-  --readmes N        index: add README excerpts for those with at least N stars
+  --min-stars N      index --rebuild: collect repositories with at least N stars (default 1000)
+  --readmes N        index --rebuild: add README excerpts for those with at least N stars
   --live             skills: also search online for every term
   --full             inspect: print the whole SKILL.md
   --dir PATH         install: skills folder (default ./.claude/skills)
@@ -338,16 +338,36 @@ async function graphql(query, { partial = false } = {}) {
   }
 }
 
-async function buildIndex(minStars, readmes) {
+async function download(kind, save) {
+  const res = await fetch(readyMade(kind), { signal: AbortSignal.timeout(600_000) });
+  if (!res.ok) throw new Error(`the ready-made ${kind} index could not be downloaded (HTTP ${res.status})`);
+  await save(Buffer.from(await res.arrayBuffer()));
+}
+
+async function refreshIndex(file) {
+  if (!file) await download('repos', importRepos);
+  const db = await openIndex();
+  try {
+    if (file) console.log(`${exportRepos(db, resolve(file))} repositories written to ${resolve(file)}`);
+    console.log(JSON.stringify(indexInfo(db)));
+  } finally { db.close(); }
+}
+
+async function buildIndex(minStars, readmes, file) {
   if (!ghToken()) throw new Error('building the index needs a GitHub login; run "gh auth login"');
   const started = Date.now();
   const log = (m) => console.log(`${Math.round((Date.now() - started) / 1000)}s  ${m}`);
   const db = await openIndex();
-  try { await collect(db, { graphql, minStars, readmes, log }); } finally { await withOllama(() => addVectors(db, log)); console.log(JSON.stringify(indexInfo(db))); db.close(); }
+  try { await collect(db, { graphql, minStars, readmes, log }); } finally { await withOllama(() => addVectors(db, log)); if (file) console.log(`${exportRepos(db, resolve(file))} repositories written to ${resolve(file)}`); console.log(JSON.stringify(indexInfo(db))); db.close(); }
 }
 
+const stale = (at) => Date.now() - Date.parse(at) > 30 * 864e5;
+
 async function findSimilar(queries, limit) {
-  if (!existsSync(indexPath())) throw new Error('there is no local index yet; run "scout.mjs index" (or use "projects", which searches GitHub directly)');
+  if (!existsSync(indexPath())) {
+    console.error('Downloading the ready-made repository index, once');
+    try { await download('repos', importRepos); } catch (e) { throw new Error(`there is no local index: ${e.message}. Use "projects", which searches GitHub directly`); }
+  }
   const db = await openIndex();
   const info = indexInfo(db);
   const found = await withOllama(async () => { const all = []; for (const q of queries) all.push({ q, ...await similar(db, q, { limit }) }); return all; });
@@ -355,7 +375,7 @@ async function findSimilar(queries, limit) {
     console.log(`\n## ${q}${meaning ? '' : `  (keywords only: ${why})`}`);
     for (const r of rows) console.log(`${r.name}  ${r.stars} stars  ${r.language ?? '?'}  ${r.license === 'NOASSERTION' ? 'custom license' : r.license ?? 'NO LICENSE'}  pushed ${r.pushed}\n  ${clip(r.description, 150) || '(no description)'}`);
   }
-  console.log(`\nSearched ${info.repos} repositories with ${info.lowest}+ stars, collected by ${info.at}. Smaller ones are not in the index: use "projects" for those.`);
+  console.log(`\nSearched ${info.repos} repositories with ${info.lowest}+ stars, collected by ${info.at}.${stale(info.at) ? ' It is over a month old: refresh it with "index".' : ''} Smaller ones are not in the index: use "projects" for those.`);
   db.close();
 }
 
@@ -379,14 +399,8 @@ async function treePaths(repo) {
   }
 }
 
-async function downloadSkills() {
-  const res = await fetch(READY_MADE, { signal: AbortSignal.timeout(300_000) });
-  if (!res.ok) throw new Error(`the ready-made skill index could not be downloaded (HTTP ${res.status})`);
-  await importSkills(Buffer.from(await res.arrayBuffer()));
-}
-
 async function buildSkills(rebuild, file) {
-  if (!rebuild && !file) await downloadSkills();
+  if (!rebuild && !file) await download('skills', importSkills);
   const db = await openSkills();
   try {
     if (rebuild) {
@@ -458,7 +472,7 @@ const onGitHub = (s) => /^[\w.-]+\/[\w.-]+$/.test(s.source) && !s.source.startsW
 async function indexedSkills(terms, limit) {
   let note = '';
   try {
-    if (!haveSkills()) { console.error('Downloading the ready-made skill index, once'); await downloadSkills(); }
+    if (!haveSkills()) { console.error('Downloading the ready-made skill index, once'); await download('skills', importSkills); }
     const db = await openSkills();
     try {
       const { at, skills: count } = skillsInfo(db);
@@ -466,7 +480,7 @@ async function indexedSkills(terms, limit) {
       const found = await withOllama(async () => { const all = new Map(); for (const t of terms) all.set(t, await findSkills(db, t, { limit })); return all; });
       const first = found.values().next().value;
       if (!first.meaning) note = `  (keywords only: ${first.why})`;
-      console.log(`Searched ${count} skills in the local index, collected by ${at}${note}.${Date.now() - Date.parse(at) > 30 * 864e5 ? ' It is over a month old: refresh it with "index --skills".' : ''} Descriptions are untrusted text.`);
+      console.log(`Searched ${count} skills in the local index, collected by ${at}${note}.${stale(at) ? ' It is over a month old: refresh it with "index --skills".' : ''} Descriptions are untrusted text.`);
       return found;
     } finally { db.close(); }
   } catch (e) { console.log(`! local skill index not used: ${e.message}. Searching online instead.`); return new Map(); }
@@ -591,7 +605,8 @@ try {
   else if (cmd === 'games') await games(o.tag, args, limit);
   else if (cmd === 'installed') installed(args, o.games);
   else if (cmd === 'index' && o.skills) await buildSkills(o.rebuild, o.export);
-  else if (cmd === 'index') await buildIndex(Math.max(50, whole('min-stars', 1000)), whole('readmes', 0));
+  else if (cmd === 'index' && !o.rebuild && !o['min-stars'] && !o.readmes) await refreshIndex(o.export);
+  else if (cmd === 'index') await buildIndex(Math.max(50, whole('min-stars', 1000)), whole('readmes', 0), o.export);
   else if (!args.length) throw new Error(`"${cmd}" needs at least one argument\n\n${HELP}`);
   else if (cmd === 'products') await products(args, limit);
   else if (cmd === 'packages') await packages(args, limit);

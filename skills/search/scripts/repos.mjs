@@ -2,10 +2,11 @@
 // README excerpts, never source code. Keyword search uses SQLite. Search by meaning is added when
 // Ollama runs here with the model below; without it, keywords still work.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, statSync, statfsSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { plainText } from './lib.mjs';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { cleanText, plainText } from './lib.mjs';
 
 export const MODEL = 'nomic-embed-text';
 export const DIMS = 256; // the model's vectors may be cut short; this keeps the index small
@@ -13,6 +14,9 @@ const OLLAMA = process.env.OLLAMA_HOST?.startsWith('http') ? process.env.OLLAMA_
 const AT_ONCE = 5; // requests to GitHub; many more would trip its limit on parallel work
 const KEEP_FREE = 300 * 2 ** 20;
 export const indexPath = () => process.env.STUDYTHENBUILD_INDEX || join(homedir(), '.cache/studythenbuild/repos.db');
+
+// Ready-made indexes, so nobody has to collect for hours. The release keeps its name; its files are replaced.
+export const readyMade = (kind) => `https://github.com/mithulpranav24012008/studythenbuild/releases/download/skills-index/${kind}.jsonl.gz`;
 
 export async function openDb(path, schema) {
   // Node warns that its built-in SQLite is experimental; that is noise here.
@@ -233,3 +237,49 @@ export function indexInfo(db, path = indexPath()) {
   const at = db.prepare('SELECT max(at) at FROM done').get().at;
   return { ...r, at, mb: path !== ':memory:' && existsSync(path) ? Math.round(statSync(path).size / 2 ** 20) : 0 };
 }
+
+/** Writes an index as one compressed file: a line about it, then a line per entry with its vector last. */
+export function writeReady(file, at, rows, fields) {
+  const lines = [JSON.stringify({ format: 1, dims: DIMS, at })];
+  for (const r of rows) lines.push(JSON.stringify([...fields(r), r.vec && Buffer.from(r.vec).toString('base64')]));
+  writeFileSync(file, gzipSync(lines.join('\n'), { level: 9 }));
+  return lines.length - 1;
+}
+
+/** Builds an index from such a file, in a new file that replaces the old one only when complete. */
+export async function readReady(data, path, { open, sql, row }) {
+  const [head, ...lines] = gunzipSync(data, { maxOutputLength: 400 * 2 ** 20 }).toString('utf8').split('\n');
+  const { format, dims, at } = JSON.parse(head);
+  if (format !== 1 || dims !== DIMS || !/^\d{4}-\d\d-\d\d$/.test(at)) throw new Error('the ready-made index has a format this version does not know; update studythenbuild');
+  const part = `${path}.part`;
+  for (const end of ['', '-wal', '-shm']) rmSync(part + end, { force: true });
+  mkdirSync(dirname(path), { recursive: true });
+  const db = await open(part);
+  try {
+    const put = db.prepare(sql);
+    db.exec('BEGIN');
+    for (const line of lines) {
+      const entry = JSON.parse(line);
+      const vec = entry.pop();
+      const values = row(entry);
+      if (!values) continue;
+      const bytes = vec ? Buffer.from(vec, 'base64') : null;
+      put.run(...values, bytes?.length === DIMS ? new Uint8Array(bytes) : null);
+    }
+    db.prepare('INSERT INTO done VALUES (?, ?)').run('ready-made', at);
+    db.exec('COMMIT; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE');
+  } finally { db.close(); }
+  for (const end of ['-wal', '-shm']) rmSync(path + end, { force: true });
+  renameSync(part, path);
+}
+
+// README excerpts stay out of the file: they are other people's prose, and the vectors keep their meaning.
+export const exportRepos = (db, file) => writeReady(file, indexInfo(db).at,
+  db.prepare('SELECT name, stars, language, license, pushed, description, topics, vec FROM repos ORDER BY name').iterate(), (r) => [r.name, r.stars, r.language, r.license, r.pushed, r.description, r.topics]);
+
+const textOrNull = (s) => (s ? cleanText(s) : null);
+export const importRepos = (data, path = indexPath()) => readReady(data, path, {
+  open: openIndex, sql: 'INSERT OR IGNORE INTO repos (name, stars, language, license, pushed, description, topics, vec) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  row: ([name, stars, language, license, pushed, description, topics]) => /^[\w.-]+\/[\w.-]+$/.test(name)
+    && [name, Number(stars) || 0, textOrNull(language), textOrNull(license), /^\d{4}-\d\d-\d\d$/.test(pushed) ? pushed : null, cleanText(description), cleanText(topics, 800)],
+});

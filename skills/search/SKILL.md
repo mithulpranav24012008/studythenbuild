@@ -43,7 +43,7 @@ Pick the sources that fit the request. Many requests need more than one row:
 
 For every kind of project, also search open source two ways, and search the web for how teams built the hard features:
 
-- `scout similar "<wish> | <phrasing> | <phrasing> | <phrasing>" ...` searches a local index of popular GitHub repositories by meaning. Use one argument per need: the whole product, then each hard feature. Always add 3 phrasings after the wish, each 5 to 12 words, written the way a project describes itself, with the usual technical names: `"watch my own movies on the tv | self-hosted media server for movies and series | home theater software for streaming a personal video library | open source media center"`. The wish alone finds far less, because projects rarely use a user's everyday words. If there is no index yet, offer to build it (see below) and go on without it.
+- `scout similar "<wish> | <phrasing> | <phrasing> | <phrasing>" ...` searches a local index of popular GitHub repositories by meaning. Use one argument per need: the whole product, then each hard feature. Always add 3 phrasings after the wish, each 5 to 12 words, written the way a project describes itself, with the usual technical names: `"watch my own movies on the tv | self-hosted media server for movies and series | home theater software for streaming a personal video library | open source media center"`. The wish alone finds far less, because projects rarely use a user's everyday words. The first use downloads the index, which takes about a minute.
 - `scout projects "<query>" ...` searches GitHub itself by keyword. Use it for small, new or niche projects, which the index leaves out.
 
 Search tips:
@@ -52,7 +52,7 @@ Search tips:
 - `scout games` tags find far better games than words do. Use 1 to 3 tags per run, since all must match.
 - `scout installed "<name>" ...` checks whether products you found are already on this computer (`--games` lists all games). Look only for relevant names: the user's app list is private.
 
-**The index.** `scout index` builds it once, and again to refresh it. It stores names, descriptions, topics and short README excerpts of repositories with 1,000 or more stars, never source code. It needs a GitHub login, Node 22.13 or newer, some disk space, and up to an hour or more, so ask the user before the first build and run it in the background. It can be stopped and continued. Searching by meaning needs Ollama with the `nomic-embed-text` model on this computer; without it, `similar` matches words only and says so.
+**The index.** It holds names, descriptions and topics of popular repositories, never source code. The first `scout similar` downloads it, and `scout index` fetches the latest one. It needs Node 22.13 or newer. Searching by meaning needs Ollama with the `nomic-embed-text` model on this computer; without it, `similar` matches words only and says so. Collecting it yourself (`scout index --rebuild`) takes an hour or more, so do that only when the user asks.
 
 Choose 4 to 8 to study: mostly shipped products, free and paid, plus 1 to 3 repositories. Prefer, in order: has the hard features, shares the target platform, can be analyzed (installed, on the web, or free to download), recent, popular. Name any feature that none covers.
 
