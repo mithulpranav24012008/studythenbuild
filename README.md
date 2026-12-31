@@ -88,6 +88,7 @@ Every `/search` looks in two databases on your computer before it goes online: o
 - It is an index, not a copy: it holds each skill's name and description and points to the original. A skill is always read and checked at its source before it is installed.
 - A technology with fewer than two skills by that name is also searched online.
 - `index --skills` downloads the latest file. `index --skills --rebuild` collects everything yourself, from the [skills.sh](https://www.skills.sh) sitemap and GitHub; it takes an hour or two and can be stopped and continued.
+
 ### Repositories
 
 118,000 GitHub repositories with 500 or more stars, so the agent can find projects by describing them. The first `/search` downloads it (38 MB).
