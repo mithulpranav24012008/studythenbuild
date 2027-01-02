@@ -19,16 +19,24 @@ export const indexPath = () => process.env.STUDYTHENBUILD_INDEX || join(homedir(
 // Ready-made indexes, so nobody has to collect for hours. The release keeps its name; its files are replaced.
 export const readyMade = (kind) => `https://github.com/mithulpranav24012008/studythenbuild/releases/download/skills-index/${kind}.jsonl.gz`;
 
+// Node has SQLite since 22.5, but only from 22.16 on with the text search that the indexes need.
+const NO_LISTS = `the local index needs Node 22.16 or newer; this is ${process.version}. Everything else works without it`;
+/** Whether this Node can use the indexes. Tries it, as some versions in between cannot. */
+export async function canSearch() {
+  try { (await openDb(':memory:', 'CREATE VIRTUAL TABLE t USING fts5(x);')).close(); return true; } catch { return false; }
+}
+
 export async function openDb(path, schema) {
   // Node warns that its built-in SQLite is experimental; that is noise here.
   const emit = process.emitWarning;
   process.emitWarning = () => {};
   let DatabaseSync;
   try { ({ DatabaseSync } = await import('node:sqlite')); }
-  catch { throw new Error(`the local index needs Node 22.13 or newer; this is ${process.version}. Everything else works without it`); }
+  catch { throw new Error(NO_LISTS); }
   finally { process.emitWarning = emit; }
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
+  if (!db.prepare("SELECT 1 FROM pragma_module_list WHERE name = 'fts5'").get()) { db.close(); throw new Error(NO_LISTS); }
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ${schema}`);
   return db;
 }

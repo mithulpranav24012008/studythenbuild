@@ -1,6 +1,6 @@
 {
   "name": "studythenbuild",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "A /search skill: finds similar products and projects, learns their stack, finds the right open source skills, then builds.",
   "author": { "name": "mithulpranav24012008", "url": "https://github.com/mithulpranav24012008" },
   "homepage": "https://github.com/mithulpranav24012008/studythenbuild",

@@ -4,10 +4,10 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, statfsSync
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { MODEL, indexInfo, indexPath, openIndex } from './repos.mjs';
+import { MODEL, canSearch, indexInfo, indexPath, openIndex } from './repos.mjs';
 import { openSkills, skillsInfo, skillsPath } from './skills.mjs';
 
-export const VERSION = '0.2.0'; // the same as in package.json and .claude-plugin/plugin.json; a test compares them
+export const VERSION = '0.2.1'; // the same as in package.json and .claude-plugin/plugin.json; a test compares them
 const REPO = 'mithulpranav24012008/studythenbuild';
 const NEWEST = `https://raw.githubusercontent.com/${REPO}/main/package.json`;
 const CACHE = join(homedir(), '.cache/studythenbuild');
@@ -20,7 +20,7 @@ export function older(a, b) {
 }
 
 /** A message if this Node is too old to run at all, or null. */
-export const tooOld = (v = process.version) => (older(v, '21.0.0') ? `This needs Node 22.13 or newer, and this computer has ${v}. Get it from https://nodejs.org and start a new session.` : null);
+export const tooOld = (v = process.version) => (older(v, '21.0.0') ? `This needs Node 22.16 or newer, and this computer has ${v}. Get it from https://nodejs.org and start a new session.` : null);
 
 /** The published version, or null. Nothing about the user is sent: it reads one public file. */
 async function newest(ms) {
@@ -63,7 +63,7 @@ async function listLine(name, path, open, count, size) {
 
 /** Looks at everything the skill uses. Changes nothing. Returns [state, what, how to fix it] lines. */
 export async function checkSetup() {
-  const sqlite = !older(process.version, '22.13.0');
+  const sqlite = await canSearch();
   const [github, login, version, ollama] = await Promise.all([
     answers('https://github.com/robots.txt'),
     process.env.GITHUB_TOKEN || process.env.GH_TOKEN ? 'token' : run('gh', 'auth', 'token') ? 'gh' : null,
@@ -71,7 +71,7 @@ export async function checkSetup() {
   // Ollama need not be running: a search starts it and stops it again. So look for the model's file.
   const model = existsSync(join(process.env.OLLAMA_MODELS || join(homedir(), '.ollama/models'), 'manifests/registry.ollama.ai/library', MODEL));
   const lines = [];
-  lines.push(sqlite ? ['ok', `Node ${process.version}`] : ['bad', `Node ${process.version}: too old for the two local lists`, 'install Node 22.13 or newer from https://nodejs.org']);
+  lines.push(sqlite ? ['ok', `Node ${process.version}`] : ['bad', `Node ${process.version}: too old for the two local lists`, 'install Node 22.16 or newer from https://nodejs.org']);
   lines.push(github ? ['ok', 'Internet: GitHub answers'] : ['bad', 'Internet: GitHub does not answer', 'check the connection, VPN or proxy']);
   if (sqlite) {
     lines.push(await listLine('Project list', indexPath(), openIndex, (db) => { const i = indexInfo(db); return { n: i.repos, at: i.at }; }, 38));

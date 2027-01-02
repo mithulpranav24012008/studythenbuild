@@ -42,7 +42,7 @@ This is the result of a real run:
 
 ## Install
 
-You need [Node](https://nodejs.org) 22.13 or newer. Then run this on Windows, Mac or Linux:
+You need [Node](https://nodejs.org) 22.16 or newer. Then run this on Windows, Mac or Linux:
 
 ```bash
 npx skills add mithulpranav24012008/studythenbuild -g

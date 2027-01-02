@@ -8,7 +8,7 @@ license: MIT
 
 Turn the user's request into a working project in six steps: understand, find similar products, analyze them, find skills, agree, build.
 
-`scout` below means `node <this skill's folder>/scripts/scout.mjs`. It needs Node 22.13+ and has no dependencies. It uses `GITHUB_TOKEN` or the `gh` login if present; without either, GitHub allows only a few searches a minute.
+`scout` below means `node <this skill's folder>/scripts/scout.mjs`. It needs Node 22.16+ and has no dependencies. It uses `GITHUB_TOKEN` or the `gh` login if present; without either, GitHub allows only a few searches a minute.
 
 ## What did the user type?
 
@@ -21,7 +21,7 @@ Turn the user's request into a working project in six steps: understand, find si
 
 Talk to the user in plain words throughout. Many are not programmers: say what a technology does for them the first time you name it, and never show raw command output as an answer. If a command fails, say what it means for them and go on with what works.
 
-If `scout` itself does not run, run `node --version`. If Node is missing or older than 22.13, tell the user to install it from https://nodejs.org, and offer to go on with web search alone.
+If `scout` itself does not run, run `node --version`. If Node is missing or older than 22.16, tell the user to install it from https://nodejs.org, and offer to go on with web search alone.
 
 ## Quick mode
 

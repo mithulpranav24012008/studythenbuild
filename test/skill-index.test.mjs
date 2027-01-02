@@ -102,7 +102,7 @@ test('the skills command uses the index first and goes online only for gaps', as
   db.prepare("INSERT INTO done VALUES ('x', date('now'))").run();
   db.close();
   const here = (p) => fileURLToPath(new URL(p, import.meta.url));
-  const run = (...args) => spawnSync(process.execPath, ['--import', here('./mock-skills.mjs'), here('../skills/search/scripts/scout.mjs'), 'skills', ...args], { encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: 'test', STUDYTHENBUILD_SKILLS: path, STUDYTHENBUILD_OLLAMA: 'off', OLLAMA_HOST: 'http://127.0.0.1:9' } });
+  const run = (...args) => spawnSync(process.execPath, ['--import', new URL('./mock-skills.mjs', import.meta.url).href, here('../skills/search/scripts/scout.mjs'), 'skills', ...args], { encoding: 'utf8', env: { ...process.env, GITHUB_TOKEN: 'test', STUDYTHENBUILD_SKILLS: path, STUDYTHENBUILD_OLLAMA: 'off', OLLAMA_HOST: 'http://127.0.0.1:9' } });
   const r = run('vite', 'zod');
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Searched 2 skills in the local index/);
