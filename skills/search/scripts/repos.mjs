@@ -1,6 +1,7 @@
 // A local, searchable index of popular GitHub repositories: names, descriptions, topics and short
 // README excerpts, never source code. Keyword search uses SQLite. Search by meaning is added when
-// Ollama runs here with the model below; without it, keywords still work.
+// Ollama runs here with the model below. Without it, the meaning of each word is learned from the
+// index itself, which finds nearly as much and needs nothing installed.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -205,17 +206,65 @@ export const ftsQuery = (text) => [...new Set(text.toLowerCase().match(/[\p{L}\p
 // confirmed on 30 others. Stars stop counting at 50,000, or famous repositories turn up everywhere.
 const WORDS = 0.2;
 const STARS = 0.1;
+// The same without Ollama, where closeness is rougher and has a smaller range, chosen and confirmed the same way.
+const LEARNED = { words: 0.3, popular: 2.5, sample: 200, least: 1000 };
 const fame = (stars) => Math.min(1.7, Math.log10((stars ?? 0) + 1) - 3);
 
 const REPOS = { table: 'repos', words: 'words', weigh: '3, 5, 5, 1', facts: 'stars', columns: 'name, stars, language, license, pushed, description, topics', popular: (r) => STARS * fame(r.stars) };
 
 /**
+ * What a text means, without a language model. Every entry of the index already has a vector, so a word
+ * means the average of the entries that use it most, and a text the sum of its words, rare ones counting
+ * more. Returns null when the index is too small to learn from.
+ */
+const loaded = new WeakMap();
+function vectorsOf(db, kind) {
+  if (loaded.has(db)) return loaded.get(db);
+  const rows = db.prepare(`SELECT id, vec FROM ${kind.table} WHERE vec IS NOT NULL`).all();
+  const at = new Map();
+  const all = new Int8Array(rows.length * DIMS);
+  const mean = new Float64Array(DIMS);
+  rows.forEach(({ id, vec }, i) => {
+    at.set(id, i * DIMS);
+    all.set(new Int8Array(vec.buffer, vec.byteOffset, DIMS), i * DIMS);
+  });
+  for (let i = 0; i < all.length; i++) mean[i % DIMS] += all[i] / rows.length;
+  const made = { at, all, mean };
+  loaded.set(db, made);
+  return made;
+}
+function learn(db, kind, phrasings, least) {
+  const { at, all, mean } = vectorsOf(db, kind);
+  if (at.size < least) return null;
+  const users = db.prepare(`SELECT rowid id FROM ${kind.words} WHERE ${kind.words} MATCH ? ORDER BY bm25(${kind.words}, ${kind.weigh}) LIMIT ${LEARNED.sample}`);
+  const count = db.prepare(`SELECT count(*) c FROM ${kind.words} WHERE ${kind.words} MATCH ?`);
+  const sum = new Float64Array(DIMS);
+  const words = new Map();
+  for (const p of phrasings) for (const w of ftsQuery(p).split(' OR ').filter(Boolean)) words.set(w, (words.get(w) ?? 0) + 1);
+  for (const [word, times] of words) {
+    const ids = users.all(word).filter((r) => at.has(r.id));
+    if (!ids.length) continue;
+    const rare = Math.log((at.size + 1) / (count.get(word).c + 1));
+    for (const { id } of ids) for (let i = 0, o = at.get(id); i < DIMS; i++) sum[i] += times * Math.max(0, rare) * (all[o + i] - mean[i]) / ids.length;
+  }
+  const size = Math.hypot(...sum);
+  if (!size) return null;
+  const close = new Map();
+  for (const [id, o] of at) {
+    let dot = 0;
+    for (let i = 0; i < DIMS; i++) dot += sum[i] * (all[o + i] - mean[i]);
+    close.set(id, dot / size / 127);
+  }
+  return close;
+}
+
+/**
  * Finds repositories for one need. People rarely use the words a project uses about itself, so the text
  * may hold several phrasings, "wish | how a project would say it | another way"; their scores are averaged.
  */
-export async function similar(db, text, { limit = 12, embedder = embed, kind = REPOS } = {}) {
+export async function similar(db, text, { limit = 12, embedder = embed, kind = REPOS, least = LEARNED.least } = {}) {
   const phrasings = [...new Set(text.split('|').map((p) => p.trim()).filter(Boolean))];
-  if (!phrasings.length) return { meaning: false, why: 'the description is empty', rows: [] };
+  if (!phrasings.length) return { meaning: false, learned: false, why: 'the description is empty', rows: [] };
   const words = new Map();
   const match = db.prepare(`SELECT rowid id, -bm25(${kind.words}, ${kind.weigh}) score FROM ${kind.words} WHERE ${kind.words} MATCH ?`);
   for (const query of phrasings.map(ftsQuery).filter(Boolean)) {
@@ -223,7 +272,8 @@ export async function similar(db, text, { limit = 12, embedder = embed, kind = R
     const best = found.reduce((a, r) => Math.max(a, r.score), 0) || 1;
     for (const r of found) words.set(r.id, (words.get(r.id) ?? 0) + r.score / best / phrasings.length);
   }
-  const close = new Map();
+  let close = new Map();
+  let learned = false;
   let why = 'the index has no meaning data yet';
   if (db.prepare(`SELECT 1 FROM ${kind.table} WHERE vec IS NOT NULL LIMIT 1`).get()) {
     try {
@@ -235,19 +285,23 @@ export async function similar(db, text, { limit = 12, embedder = embed, kind = R
         for (let i = 0; i < DIMS; i++) dot += sum[i] * ((vec[i] << 24) >> 24);
         close.set(id, dot);
       }
-    } catch { why = 'Ollama is not running'; }
+    } catch {
+      why = 'Ollama is not running';
+      const made = learn(db, kind, phrasings, least);
+      if (made) { close = made; learned = true; }
+    }
   }
-  const meaning = close.size > 0;
+  const meaning = close.size > 0 && !learned;
   // A repository not yet compared by meaning counts as average, so its words can still bring it up.
-  const average = meaning ? [...close.values()].reduce((a, b) => a + b, 0) / close.size : 0;
+  const average = close.size ? [...close.values()].reduce((a, b) => a + b, 0) / close.size : 0;
   const scored = [];
   for (const row of db.prepare(`SELECT id, ${kind.facts} FROM ${kind.table}`).iterate()) {
     const { id } = row;
     if (!close.has(id) && !words.has(id)) continue;
-    scored.push({ id, close: close.get(id) ?? null, score: (close.get(id) ?? average) + WORDS * (words.get(id) ?? 0) + kind.popular(row) });
+    scored.push({ id, close: close.get(id) ?? null, score: (close.get(id) ?? average) + (learned ? LEARNED.words : WORDS) * (words.get(id) ?? 0) + (learned ? LEARNED.popular : 1) * kind.popular(row) });
   }
   const get = db.prepare(`SELECT ${kind.columns} FROM ${kind.table} WHERE id = ?`);
-  return { meaning, why, rows: scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ id, score, close: c }) => ({ ...get.get(id), score, close: c })) };
+  return { meaning, learned, why, rows: scored.sort((a, b) => b.score - a.score).slice(0, limit).map(({ id, score, close: c }) => ({ ...get.get(id), score, close: c })) };
 }
 
 export function indexInfo(db, path = indexPath()) {

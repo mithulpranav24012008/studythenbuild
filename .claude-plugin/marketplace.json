@@ -1,0 +1,8 @@
+{
+  "name": "studythenbuild",
+  "owner": { "name": "mithulpranav24012008", "url": "https://github.com/mithulpranav24012008" },
+  "metadata": { "description": "A /search skill that studies similar products and finds the right skills before it builds." },
+  "plugins": [
+    { "name": "studythenbuild", "source": "./", "description": "Finds similar products and projects, learns their stack, finds the right open source skills, then builds.", "category": "development" }
+  ]
+}

@@ -6,10 +6,12 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { asarPaths, audit, detectFromPaths, detectShipped, detectWeb, frontmatter, isAbout, laterScripts, matchTags, namedTech, nodePackages, parseItchFeed, parseManifest, parseSkillId, pickManifests, plainText, rankProjects, safeRelative, skillDirs, unescapeHtml } from './lib.mjs';
 import { addVectors, collect, exportRepos, importRepos, indexInfo, indexPath, openIndex, outdated, readyMade, refreshRepos, similar, withOllama } from './repos.mjs';
+import { VERSION, check, closest, tooOld, updateNotice } from './setup.mjs';
 import { collectSkills, dropCopies, exportSkills, findSkills, haveSkills, importSkills, openSkills, readSitemap, refreshSkills, skillText, skillsInfo, skillsPath } from './skills.mjs';
 
 const HELP = `scout - find similar products and projects, their stack, and skills for that stack
 
+  scout.mjs check                                  what works here, what is missing and how to fix it
   scout.mjs products "<query>" ["<query>" ...]     apps and launches: App Store, Flathub, Show HN
   scout.mjs games [--tag T ...] ["<query>" ...]    free and paid games: Steam, itch.io, App Store
   scout.mjs packages "<query>" ["<query>" ...]     libraries and tools: npm, crates.io
@@ -34,7 +36,20 @@ const HELP = `scout - find similar products and projects, their stack, and skill
   --full             inspect: print the whole SKILL.md
   --dir PATH         install: skills folder (default ./.claude/skills)
   --global           install: use ~/.claude/skills
-  --accept-risk      install: allow a skill with high-risk findings`;
+  --accept-risk      install: allow a skill with high-risk findings
+  --version          print the version
+
+"scout.mjs help <command>" shows one command with an example.`;
+
+const EXAMPLES = {
+  check: '', products: '"habit tracker" "daily planner"', games: '--tag FPS --tag Parkour "wall running"', packages: '"markdown parser"', installed: '"notion"', shipped: '"/Applications/Some App.app"',
+  web: 'https://example.com', projects: '"habit tracker"', similar: '"track my habits | open source habit tracker with streaks | daily routine app"', index: '--skills', stack: 'iSoron/uhabits',
+  skills: '"react" "indexeddb"', inspect: 'vercel-labs/agent-skills/react-best-practices', install: 'vercel-labs/agent-skills/react-best-practices@<the commit that inspect printed>',
+};
+const COMMANDS = Object.keys(EXAMPLES);
+// The lines of the help that belong to one command, and an example.
+const helpFor = (cmd) => `${HELP.split('\n').filter((l) => l.startsWith(`  scout.mjs ${cmd} `)).join('\n')}\n\nExample: scout.mjs ${cmd}${EXAMPLES[cmd] && ` ${EXAMPLES[cmd]}`}`;
+const unknown = (word) => { const near = closest(word, COMMANDS); return `There is no command "${word}".${near ? ` Did you mean "${near}"?\n\n${helpFor(near)}` : ` The commands are: ${COMMANDS.join(', ')}.`}`; };
 
 let token;
 function ghToken() {
@@ -448,8 +463,8 @@ async function findSimilar(queries, limit) {
   const db = await openIndex();
   const info = indexInfo(db);
   const found = await withOllama(async () => { const all = []; for (const q of queries) all.push({ q, ...await similar(db, q, { limit }) }); return all; });
-  for (const { q, rows, meaning, why } of found) {
-    console.log(`\n## ${q}${meaning ? '' : `  (keywords only: ${why})`}`);
+  for (const { q, rows, meaning, learned, why } of found) {
+    console.log(`\n## ${q}${meaning || learned ? '' : `  (keywords only: ${why})`}`);
     for (const r of rows) console.log(`${r.name}  ${r.stars} stars  ${r.language ?? '?'}  ${r.license === 'NOASSERTION' ? 'custom license' : r.license ?? 'NO LICENSE'}  pushed ${r.pushed}\n  ${clip(r.description, 150) || '(no description)'}`);
   }
   console.log(`\nSearched ${info.repos} repositories with ${info.lowest}+ stars, collected by ${info.at}.${stale(info.at) ? ' It is over a month old: refresh it with "index".' : ''} Smaller ones are not in the index: use "projects" for those.`);
@@ -551,7 +566,7 @@ async function indexedSkills(terms, limit) {
       if (!count) throw new Error('it is empty');
       const found = await withOllama(async () => { const all = new Map(); for (const t of terms) all.set(t, await findSkills(db, t, { limit })); return all; });
       const first = found.values().next().value;
-      if (!first.meaning) note = `  (keywords only: ${first.why})`;
+      if (!first.meaning && !first.learned) note = `  (keywords only: ${first.why})`;
       console.log(`Searched ${count} skills in the local index, collected by ${at}${note}.${stale(at) ? ' It is over a month old: refresh it with "index --skills".' : ''} Descriptions are untrusted text.`);
       return found;
     } finally { db.close(); }
@@ -665,22 +680,28 @@ async function install(ids, dir, acceptRisk) {
 }
 
 try {
+  if (tooOld()) throw new Error(tooOld());
   const { values: o, positionals: [cmd, ...args] } = parseArgs({
     allowPositionals: true,
-    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, skills: { type: 'boolean' }, rebuild: { type: 'boolean' }, update: { type: 'boolean' }, export: { type: 'string' }, live: { type: 'boolean' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' } },
+    options: { limit: { type: 'string' }, tag: { type: 'string', multiple: true, default: [] }, 'min-stars': { type: 'string' }, readmes: { type: 'string' }, skills: { type: 'boolean' }, rebuild: { type: 'boolean' }, update: { type: 'boolean' }, export: { type: 'string' }, live: { type: 'boolean' }, full: { type: 'boolean' }, dir: { type: 'string' }, global: { type: 'boolean' }, 'accept-risk': { type: 'boolean' }, games: { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' } },
   });
   const whole = (name, fallback) => { const v = o[name] === undefined ? fallback : Number(o[name]); if (!(Number.isInteger(v) && v >= 0)) throw new Error(`--${name} must be a whole number`); return v; };
   const limit = o.limit === undefined ? undefined : Number(o.limit);
   if (limit !== undefined && !(Number.isInteger(limit) && limit > 0 && limit <= 50)) throw new Error('--limit must be a whole number from 1 to 50');
-  if (o.help || !cmd) console.log(HELP);
-  else if (!['products', 'games', 'packages', 'installed', 'shipped', 'web', 'projects', 'similar', 'index', 'stack', 'skills', 'inspect', 'install'].includes(cmd)) throw new Error(`unknown command "${cmd}"\n\n${HELP}`);
+  const topic = cmd === 'help' ? args[0] : o.help ? cmd : undefined;
+  if (o.version) console.log(VERSION);
+  else if (topic && !COMMANDS.includes(topic)) throw new Error(unknown(topic));
+  else if (topic) console.log(helpFor(topic));
+  else if (o.help || !cmd || cmd === 'help') console.log(HELP);
+  else if (!COMMANDS.includes(cmd)) throw new Error(unknown(cmd));
+  else if (cmd === 'check') failures += await check();
   else if (cmd === 'games') await games(o.tag, args, limit);
   else if (cmd === 'installed') installed(args, o.games);
   else if (cmd === 'index' && o.update) await updateIndex(o.skills ? 'skills' : 'repos', Math.max(50, whole('min-stars', 500)), o.export);
   else if (cmd === 'index' && o.skills) await buildSkills(o.rebuild, o.export);
   else if (cmd === 'index' && !o.rebuild && !o['min-stars'] && !o.readmes) await refreshIndex(o.export);
   else if (cmd === 'index') await buildIndex(Math.max(50, whole('min-stars', 1000)), whole('readmes', 0), o.export);
-  else if (!args.length) throw new Error(`"${cmd}" needs at least one argument\n\n${HELP}`);
+  else if (!args.length) throw new Error(`"${cmd}" needs something to work on.\n\n${helpFor(cmd)}`);
   else if (cmd === 'products') await products(args, limit);
   else if (cmd === 'packages') await packages(args, limit);
   else if (cmd === 'shipped') shipped(args);
@@ -692,7 +713,10 @@ try {
   else if (cmd === 'inspect') for (const r of await each(args, loadSkill)) r.error ? console.log(`\n## ${r.input}\n! failed: ${r.error}`) : report(r.value, o.full);
   else await install(args, resolve(o.dir ?? (o.global ? join(homedir(), '.claude/skills') : '.claude/skills')), o['accept-risk']);
   if (failures) process.exitCode = 1;
+  if (['similar', 'skills'].includes(cmd)) await updateNotice();
 } catch (e) {
-  console.error(e.message);
+  const flag = e.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' && e.message.match(/'(-[^']*)'/)?.[1];
+  const near = flag && closest(flag.replace(/^-+/, ''), ['limit', 'tag', 'live', 'full', 'dir', 'global', 'accept-risk', 'games', 'skills', 'rebuild', 'help', 'version']);
+  console.error(flag ? `There is no option ${flag}.${near ? ` Did you mean --${near}?` : ''} "scout.mjs help" lists them all.` : e.message);
   process.exitCode = 2;
 }

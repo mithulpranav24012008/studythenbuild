@@ -42,19 +42,48 @@ This is the result of a real run:
 
 ## Install
 
-For Claude Code:
+You need [Node](https://nodejs.org) 22.13 or newer. Then run this on Windows, Mac or Linux:
 
 ```bash
-git clone https://github.com/mithulpranav24012008/studythenbuild.git
-mkdir -p ~/.claude/skills
-ln -s "$PWD/studythenbuild/skills/search" ~/.claude/skills/search
+npx skills add mithulpranav24012008/studythenbuild -g
 ```
 
-Start a new session, then type `/search` and what you want to make. For another agent, copy `skills/search` into the folder it reads skills from.
+It asks which of your agents should get it (Claude Code, Codex, Cursor and others). Start a new session and type:
 
-Needs Node 21+. No dependencies or API keys. Signing in with the GitHub CLI (`gh auth login`) raises GitHub's rate limits.
+```
+/search check
+```
 
-Deep analysis of shipped software needs the [REA](https://github.com/morluto/rea) MCP server, installed separately. Without it, the skill falls back to file names, page scripts and public information.
+That tells you what works, what is missing and how to fix it. There is nothing else to set up: no account, no API key.
+
+To update later: `npx skills update search -g`. The skill tells you, at most once a day, when a new version is out.
+
+<details>
+<summary>Other ways to install</summary>
+
+As a Claude Code plugin. Its command is then `/studythenbuild:search`:
+
+```
+/plugin install studythenbuild --marketplace mithulpranav24012008/studythenbuild
+```
+
+By hand: copy the folder `skills/search` into the folder your agent reads skills from, for Claude Code `~/.claude/skills`.
+
+</details>
+
+**Optional, for more:**
+
+- Signing in with the [GitHub CLI](https://cli.github.com) (`gh auth login`) raises GitHub's rate limits.
+- [Ollama](https://ollama.com) with `ollama pull nomic-embed-text` makes searches by meaning slightly better.
+- The [REA](https://github.com/morluto/rea) MCP server allows a deep look at installed apps. Without it, the skill uses file names, page scripts and public information.
+
+## Three ways to use it
+
+| Type | For |
+|---|---|
+| `/search` and your idea | The full study described above, for something you care about |
+| `/search quick` and your idea | Small ideas: a short look at similar projects and skills, a ten-line plan, then it builds |
+| `/search check` | Testing your setup |
 
 ## The script
 
@@ -62,6 +91,7 @@ The skill drives `skills/search/scripts/scout.mjs`, which also works alone:
 
 | Command | Does |
 |---|---|
+| `check` | Shows what works here, what is missing and how to fix it |
 | `products "<query>" ...` | Finds apps and launches on the App Store, Flathub and Show HN |
 | `games --tag "<tag>" "<query>" ...` | Finds similar games on Steam, itch.io and the App Store |
 | `packages "<query>" ...` | Finds libraries and tools on npm and crates.io |
@@ -98,7 +128,15 @@ Every `/search` looks in two databases on your computer before it goes online: o
 
 Both lists are updated at the start of every month by [a job on GitHub](.github/workflows/update-lists.yml). When your copy is over 30 days old, the next `/search` downloads the new one by itself. An index you collected yourself is never replaced.
 
-Both need Node 22.13 or newer. Searching by meaning uses [Ollama](https://ollama.com) with `nomic-embed-text` on your computer, started for the search and stopped after it if it was not already running. Without it, keyword search still works. The files are in `~/.cache/studythenbuild`. Delete them whenever you like.
+Both are searched by meaning, not only by words. Without Ollama, the skill works out what each word means from the entries that use it, on your computer. On 30 test descriptions it had not been tuned on, each with four phrasings, this was the result:
+
+| | Right project first | Right project in the top 5 | Expected projects found in the top 10 |
+|---|---|---|---|
+| Words only (version 0.1) | 33% | 70% | 39% |
+| Without Ollama | 47% | 73% | 46% |
+| With Ollama | 57% | 73% | 48% |
+
+Ollama is started for a search and stopped after it if it was not already running. The files are in `~/.cache/studythenbuild`. Delete them whenever you like.
 
 Is your work listed and you want it removed? Open an issue.
 
@@ -106,7 +144,7 @@ Is your work listed and you want it removed? Open an issue.
 
 Skills are instructions your agent will follow, so a bad one can do harm. `inspect` looks for patterns such as hidden characters, requests to keep things from you, credential access and downloads piped into a shell. `install` refuses unpinned skills, skills with high-risk findings, and overwriting an existing skill. These checks catch obvious problems. They do not prove that a skill is safe. They can also raise false alarms: this skill's own checker is flagged, because it contains the patterns it looks for.
 
-Your queries are sent to the sources searched (Apple, Flathub, Hacker News search, Steam, itch.io, npm, crates.io, GitHub, skills.sh) and your agent's web search. Your GitHub token is sent only to `api.github.com`.
+Your queries are sent to the sources searched (Apple, Flathub, Hacker News search, Steam, itch.io, npm, crates.io, GitHub, skills.sh) and your agent's web search. Your GitHub token is sent only to `api.github.com`. Once a day it reads this repository's version number from GitHub, and sends nothing about you; `STUDYTHENBUILD_UPDATES=off` turns that off.
 
 The skill analyzes only copies you have lawfully, does not work around copy protection or anti-cheat, and does not copy a product's code or assets. App names found on your computer become part of your conversation with the agent, so the skill looks only for relevant ones.
 
@@ -115,6 +153,8 @@ The skill analyzes only copies you have lawfully, does not work around copy prot
 ```bash
 npm test
 ```
+
+Every change is tested on Windows, Mac and Linux, including a fresh install and a real search.
 
 ## License
 

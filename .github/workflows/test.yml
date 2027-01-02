@@ -1,0 +1,41 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22.13', '24']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+
+      # What a new user does first, with the real lists: install, check the setup, search. No Ollama here.
+      - name: Install with one line
+        run: npx -y skills add . -g -y -a claude-code
+      - name: Check the setup and search
+        shell: bash
+        run: |
+          scout="$HOME/.claude/skills/search/scripts/scout.mjs"
+          node "$scout" check
+          node "$scout" similar "habit tracker with streaks | open source habit tracking app | self-hosted habit tracker" | tee found.txt
+          grep -q "iSoron/uhabits" found.txt
+          if grep -q "keywords only" found.txt; then echo "search by meaning did not work"; exit 1; fi
+          node "$scout" skills react
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

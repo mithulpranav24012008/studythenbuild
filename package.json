@@ -1,10 +1,10 @@
 {
   "name": "studythenbuild",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "A /search skill: find similar products and projects, learn their stack, equip your agent with the right open source skills, then build.",
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=21" },
+  "engines": { "node": ">=22.13" },
   "scripts": { "test": "node --test test/*.test.mjs" }
 }

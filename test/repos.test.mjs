@@ -32,7 +32,7 @@ test('collects pages, resumes, and finds repositories by word', async () => {
     if (q.includes('repositoryCount')) return { search: { repositoryCount: many ? 5 : 0 } };
     return q.includes('after:') ? { search: { pageInfo: { hasNextPage: false }, nodes: [node(3), node(4)] } } : { search: { pageInfo: { hasNextPage: true, endCursor: 'c' }, nodes: [node(0), node(1), node(2)] } };
   };
-  const options = { graphql, minStars: 1000, readmes: 0, log: () => {}, path: '/tmp/x' };
+  const options = { graphql, minStars: 1000, readmes: 0, log: () => {}, path: join(tmpdir(), 'x') };
   await collect(db, options);
   assert.equal(indexInfo(db, ':memory:').repos, 5);
   const before = calls;
@@ -85,6 +85,25 @@ test('fame breaks ties but does not beat a real match', async () => {
   assert.deepEqual((await similar(db, 'offline recipe manager', off)).rows.map((r) => r.name).slice(0, 1), ['b/big']);
   saveRepos(db, [row('d/plain', 1000, 'Sheet music viewer'), row('e/huge', 450_000, 'Everything about computers')]);
   assert.deepEqual((await similar(db, 'sheet music', off)).rows.map((r) => r.name), ['d/plain']);
+});
+
+test('without Ollama, learns from the index what a word means', async () => {
+  const db = await openIndex(':memory:');
+  // "film" and "movie" never appear together, but both are used by entries of the same kind.
+  const kinds = [['film', 'movie', 'player'], ['budget', 'money', 'tracker'], ['puzzle', 'jump', 'level']];
+  const rows = [];
+  for (let i = 0; i < 90; i++) { const k = i % 3; rows.push(row(`o/r${i}`, 2000, `${kinds[k][i % 2]} ${kinds[k][2]} ${i}`)); }
+  rows.push(row('o/target', 2000, 'Cinema at home'));
+  saveRepos(db, rows);
+  const set = db.prepare('UPDATE repos SET vec = ? WHERE name = ?');
+  rows.forEach((r, i) => set.run(new Uint8Array(pack(Array.from({ length: DIMS }, (_, j) => (j === (r.name === 'o/target' ? 0 : i % 3) ? 1 : ((i * 7 + j * 13) % 10) / 60))).buffer), r.name));
+  const { rows: found, meaning, learned } = await similar(db, 'film', { ...off, least: 50, limit: 91 });
+  assert.equal(meaning, false);
+  assert.equal(learned, true);
+  const place = (n) => found.findIndex((r) => r.name === n);
+  assert.ok(place('o/r3') < 45 && place('o/target') < 45, 'entries of the same kind come first, also without the word');
+  assert.ok(place('o/r1') > 30, 'entries of another kind come later');
+  assert.equal((await similar(db, 'film', off)).learned, false, 'too few entries to learn from');
 });
 
 test('a repository without meaning data can still be found by its words', async () => {

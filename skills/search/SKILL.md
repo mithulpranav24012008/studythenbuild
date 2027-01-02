@@ -1,6 +1,6 @@
 ---
 name: search
-description: Research a build request across the internet before writing code, then build it. Works for any kind of project, such as a website, web app, mobile or desktop app, game, command-line tool, library, browser extension, bot, API or automation. Finds similar shipped products (free and paid) and open source projects, analyzes the technologies they use (with REA for shipped software), infers the ones that cannot be detected, finds and checks an open source agent skill for each technology, and uses the chosen skills to build what the user asked for. Use when the user types /search followed by something they want made ("/search I wanna make a habit tracker app with streaks and friends", "/search I wanna make an fps game with wall running"), or asks to find similar projects and the right skills before building. Not for plain web lookups or questions.
+description: Research a build request across the internet before writing code, then build it. Works for any kind of project, such as a website, web app, mobile or desktop app, game, command-line tool, library, browser extension, bot, API or automation. Finds similar shipped products (free and paid) and open source projects, analyzes the technologies they use (with REA for shipped software), infers the ones that cannot be detected, finds and checks an open source agent skill for each technology, and uses the chosen skills to build what the user asked for. Use when the user types /search followed by something they want made ("/search I wanna make a habit tracker app with streaks and friends", "/search I wanna make an fps game with wall running"), or asks to find similar projects and the right skills before building. "/search quick ..." does a short version for small ideas, and "/search check" tests the setup. Not for plain web lookups or questions.
 license: MIT
 ---
 
@@ -8,7 +8,31 @@ license: MIT
 
 Turn the user's request into a working project in six steps: understand, find similar products, analyze them, find skills, agree, build.
 
-`scout` below means `node <this skill's folder>/scripts/scout.mjs`. It needs Node 21+ and has no dependencies. It uses `GITHUB_TOKEN` or the `gh` login if present; without either, GitHub allows only a few searches a minute.
+`scout` below means `node <this skill's folder>/scripts/scout.mjs`. It needs Node 22.13+ and has no dependencies. It uses `GITHUB_TOKEN` or the `gh` login if present; without either, GitHub allows only a few searches a minute.
+
+## What did the user type?
+
+| After `/search` | Do |
+|---|---|
+| Nothing | Ask what they want to make, with two or three short examples of different kinds. Do not start researching |
+| `check` | Run `scout check` and explain the result in plain words: what works, what needs fixing and the one command that fixes it. Offer to run a fix; do not run it unasked |
+| `quick` and an idea | [Quick mode](#quick-mode) |
+| An idea | All six steps below. If it is small (one screen, one script, a weekend toy) and they gave no sign of wanting research, say in one line that `quick` exists, then go on |
+
+Talk to the user in plain words throughout. Many are not programmers: say what a technology does for them the first time you name it, and never show raw command output as an answer. If a command fails, say what it means for them and go on with what works.
+
+If `scout` itself does not run, run `node --version`. If Node is missing or older than 22.13, tell the user to install it from https://nodejs.org, and offer to go on with web search alone.
+
+## Quick mode
+
+For a small idea, or when the user is in a hurry. The rules below still hold, and nothing is installed without a yes. Aim to start building within a few minutes:
+
+1. Take the request as it is. State your assumptions in a line; ask only if you cannot build without the answer.
+2. Run these three together: `scout similar "<wish> | <phrasing> | <phrasing> | <phrasing>"` once for the whole product; `scout projects` with two or three plain queries of 2 to 3 words, because a small idea is usually matched by small projects, which the local index leaves out; and `scout skills` once with the two or three main technologies or the one hard part. Do not search further. If nothing fits, say "no skill": a small build rarely needs one. Open at most two of the projects, for the one hard part.
+3. Say in ten lines or fewer: what you will build, two or three similar projects with links, the technologies, at most two skills (each after `scout inspect`, with its license and findings), and what you left out. Then ask once for a yes.
+4. Build the smallest version that does what they asked, in a new folder unless they are already in a project for it, and say where it is. Run it, look at it at phone and desktop size if it has a screen, use its main feature yourself, and say what you did not check.
+
+End by saying that a full `/search` can look deeper: shipped products, user complaints and a skill for every technology.
 
 ## Rules that hold throughout
 
@@ -52,7 +76,7 @@ Search tips:
 - `scout games` tags find far better games than words do. Use 1 to 3 tags per run, since all must match.
 - `scout installed "<name>" ...` checks whether products you found are already on this computer (`--games` lists all games). Look only for relevant names: the user's app list is private.
 
-**The index.** It holds names, descriptions and topics of popular repositories, never source code. The first `scout similar` downloads it, and `scout index` fetches the latest one. It needs Node 22.13 or newer. Searching by meaning needs Ollama with the `nomic-embed-text` model on this computer; without it, `similar` matches words only and says so. Collecting it yourself (`scout index --rebuild`) takes an hour or more, so do that only when the user asks.
+**The index.** It holds names, descriptions and topics of popular repositories, never source code. The first `scout similar` downloads it, and `scout index` fetches the latest one. It finds projects by meaning on any computer. Ollama with the `nomic-embed-text` model makes that slightly better and is used if present, so never ask the user to install it. Collecting it yourself (`scout index --rebuild`) takes an hour or more, so do that only when the user asks.
 
 Choose 4 to 8 to study: mostly shipped products, free and paid, plus 1 to 3 repositories. Prefer, in order: has the hard features, shares the target platform, can be analyzed (installed, on the web, or free to download), recent, popular. Name any feature that none covers.
 

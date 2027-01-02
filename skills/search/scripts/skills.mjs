@@ -154,6 +154,7 @@ export const skillText = (s) => `${s.name.split('/').pop().replace(/[-_.]/g, ' '
 // collection shares.
 const popularity = (s) => 0.85 * (s.place ? 1 - Math.log10(s.place) / 5 : 0) + 0.15 * Math.min(1, Math.log10((s.stars ?? 0) + 1) / 5);
 const LEAD = 0.6; // below this closeness, "close in meaning" is noise
+const LEARNED_LEAD = 0.38; // the same, for meaning learned without Ollama
 const phrase = (s) => ` ${s.toLowerCase().split(/[^\p{L}\p{N}+#]+/u).filter(Boolean).map((w) => w.replace(/(?<=\w{3})s$/, '')).join(' ')} `;
 const KIND = { table: 'skills', words: 'skill_words', weigh: '5, 2', facts: 'stars, place', columns: 'name, stars, place, license, description', popular: (r) => 0.3 * popularity(r) };
 
@@ -162,11 +163,11 @@ const KIND = { table: 'skills', words: 'skill_words', weigh: '5, 2', facts: 'sta
  * that are only close in meaning. `named` tells the caller which are certain.
  */
 export async function findSkills(db, term, { limit = 5, embedder = embed } = {}) {
-  const { rows, meaning, why } = await similar(db, term, { limit: 400, embedder, kind: KIND });
+  const { rows, meaning, learned, why } = await similar(db, term, { limit: 400, embedder, kind: KIND });
   const phrasings = term.split('|').map((p) => p.trim()).filter(Boolean);
   const tier = (r) => (phrasings.some((p) => isAbout(p, r.name)) ? 2 : phrasings.some((p) => phrase(r.description).includes(phrase(p))) ? 1 : 0);
-  const ranked = rows.map((r) => ({ ...r, tier: tier(r) })).filter((r) => r.tier || (r.close ?? 1) >= LEAD).sort((a, b) => b.tier - a.tier || b.score - a.score);
-  return { meaning, why, rows: ranked.slice(0, limit), named: ranked.filter((r) => r.tier === 2).length };
+  const ranked = rows.map((r) => ({ ...r, tier: tier(r) })).filter((r) => r.tier || (r.close ?? 1) >= (learned ? LEARNED_LEAD : LEAD)).sort((a, b) => b.tier - a.tier || b.score - a.score);
+  return { meaning, learned, why, rows: ranked.slice(0, limit), named: ranked.filter((r) => r.tier === 2).length };
 }
 
 export function skillsInfo(db) {
